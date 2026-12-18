@@ -204,19 +204,15 @@ def simulate_schedule(
     )
     idle_fraction = min(1.0, max(0.0, idle_fraction))
 
-    high_watermark: list[int] = []
-    for stage in range(num_stages):
-        events: list[tuple[float, int]] = []
-        for microbatch in range(num_microbatches):
-            events.append((done[(stage, microbatch, "forward")][1], 1))
-            events.append((done[(stage, microbatch, "backward")][1], -1))
-        events.sort(key=lambda event: (event[0], event[1]))
-        current = 0
-        peak = 0
-        for _, delta in events:
-            current = max(0, current + delta)
-            peak = max(peak, current)
-        high_watermark.append(peak)
+    current = [0] * num_stages
+    peak = [0] * num_stages
+    for op in ops:
+        if op.kind == "forward":
+            current[op.stage] += 1
+            peak[op.stage] = max(peak[op.stage], current[op.stage])
+        else:
+            current[op.stage] = max(0, current[op.stage] - 1)
+    high_watermark = [peak[stage] for stage in range(num_stages)]
 
     return ScheduleTrace(
         ops=tuple(ops),
@@ -374,14 +370,14 @@ class Pipeline(nn.Module):
         self.num_microbatches = num_microbatches
         self.schedule: ScheduleName = schedule
         if stage_cycles is None:
-            self.stage_cycles = tuple(stage.simulated_cycles for stage in stages)
+            cycles = tuple(float(stage.simulated_cycles) for stage in stages)
         else:
             cycles = tuple(float(value) for value in stage_cycles)
-            if len(cycles) != len(stages):
-                raise ValueError("stage_cycles length must match stages")
-            if any(not math.isfinite(value) or value <= 0.0 for value in cycles):
-                raise ValueError("stage_cycles must be finite and positive")
-            self.stage_cycles = cycles
+        if len(cycles) != len(stages):
+            raise ValueError("stage_cycles length must match stages")
+        if any(not math.isfinite(value) or value <= 0.0 for value in cycles):
+            raise ValueError("stage_cycles must be finite and positive")
+        self.stage_cycles = cycles
 
     def forward(self, inputs: Tensor) -> Tensor:
         """Full-batch inference through all stages; training uses ``step``."""
@@ -428,16 +424,7 @@ class Pipeline(nn.Module):
         pending = [0] * len(self.stages)
         peak_pending = [0] * len(self.stages)
 
-        ordered_ops = sorted(
-            trace.ops,
-            key=lambda op: (
-                op.start,
-                op.stage,
-                0 if op.kind == "forward" else 1,
-                op.microbatch,
-            ),
-        )
-        for op in ordered_ops:
+        for op in trace.ops:
             stage_index = op.stage
             microbatch = op.microbatch
             if op.kind == "forward":
@@ -563,7 +550,10 @@ def max_grad_delta(pipeline: Pipeline, reference: Sequence[Tensor]) -> float:
     for parameter, expected in zip(parameters, reference):
         if parameter.grad is None:
             raise RuntimeError("pipeline parameter has no gradient")
-        largest = max(largest, (parameter.grad - expected).abs().max().item())
+        difference = (parameter.grad - expected).abs()
+        if not bool(torch.isfinite(difference).all()):
+            return math.inf
+        largest = max(largest, float(difference.max().item()))
     return largest
 
 
@@ -944,13 +934,16 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
-    config = RunConfig(
-        batch_size=args.batch_size,
-        num_microbatches=args.microbatches,
-        num_stages=args.stages,
-        hidden_dim=args.hidden,
-        seed=args.seed,
-    )
+    try:
+        config = RunConfig(
+            batch_size=args.batch_size,
+            num_microbatches=args.microbatches,
+            num_stages=args.stages,
+            hidden_dim=args.hidden,
+            seed=args.seed,
+        )
+    except ValueError as exc:
+        parser.error(str(exc))
     return run_demo(config, show_gantt=not args.no_gantt)
 
 

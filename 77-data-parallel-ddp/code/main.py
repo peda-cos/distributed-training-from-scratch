@@ -184,6 +184,18 @@ def _missing_grad_params(module: nn.Module) -> list[str]:
 # ---------------------------------------------------------------------------
 
 
+def _finite_positive(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return numeric
+
+
 @dataclass(frozen=True)
 class RunConfig:
     world_size: int = 4
@@ -213,12 +225,12 @@ class RunConfig:
             raise ValueError(f"batch_size must be in [1, {DATASET_SIZE}]")
         if self.hidden_dim < 1:
             raise ValueError("hidden_dim must be positive")
-        if self.lr <= 0:
-            raise ValueError("lr must be positive")
-        if self.bucket_cap_mb <= 0:
-            raise ValueError("bucket_cap_mb must be positive")
+        _finite_positive(self.lr, "lr")
+        _finite_positive(self.bucket_cap_mb, "bucket_cap_mb")
         if self.sync_mode not in {"bucketed", "naive"}:
             raise ValueError("sync_mode must be 'bucketed' or 'naive'")
+        if self.backend not in {"gloo", "nccl"}:
+            raise ValueError("backend must be 'gloo' or 'nccl'")
         if self.no_sync_microbatches < 1:
             raise ValueError("no_sync_microbatches must be at least 1")
         divisor = self.world_size * self.no_sync_microbatches
@@ -523,6 +535,53 @@ class DistributedDataParallel(nn.Module):
         self.stats.sync_seconds += time.perf_counter() - started
 
     def _sync_naive(self) -> None:
+        if self.find_unused_parameters:
+            parameters = [
+                parameter
+                for parameter in self.module.parameters()
+                if parameter.requires_grad
+            ]
+            if not parameters:
+                self._reset_buckets()
+                return
+            local_used = torch.tensor(
+                [1 if parameter.grad is not None else 0 for parameter in parameters],
+                dtype=torch.int32,
+                device=parameters[0].device,
+            )
+            if self.world_size > 1:
+                dist.all_reduce(local_used, op=dist.ReduceOp.MAX, async_op=False)
+                self.stats.allreduce_calls += 1
+                self.stats.allreduce_bytes += (
+                    local_used.numel() * local_used.element_size()
+                )
+            for index, parameter in enumerate(parameters):
+                if not bool(local_used[index].item()):
+                    continue
+                if parameter.grad is None:
+                    reduced = torch.zeros_like(parameter)
+                    if self.world_size > 1:
+                        dist.all_reduce(
+                            reduced, op=dist.ReduceOp.SUM, async_op=False
+                        )
+                        self.stats.allreduce_calls += 1
+                        self.stats.allreduce_bytes += (
+                            reduced.numel() * reduced.element_size()
+                        )
+                    reduced.div_(self.world_size)
+                    parameter.grad = reduced
+                    continue
+                if self.world_size > 1:
+                    dist.all_reduce(
+                        parameter.grad, op=dist.ReduceOp.SUM, async_op=False
+                    )
+                    self.stats.allreduce_calls += 1
+                    self.stats.allreduce_bytes += (
+                        parameter.grad.numel() * parameter.grad.element_size()
+                    )
+                parameter.grad.div_(self.world_size)
+            self._reset_buckets()
+            return
         for parameter in self.module.parameters():
             if not parameter.requires_grad or parameter.grad is None:
                 continue
@@ -558,6 +617,22 @@ class DistributedDataParallel(nn.Module):
 
     def _sync_find_unused(self) -> None:
         for bucket in self.buckets:
+            local_used = torch.tensor(
+                [
+                    1 if parameter.grad is not None else 0
+                    for parameter in bucket.params
+                ],
+                dtype=torch.int32,
+                device=bucket.flat.device,
+            )
+            if self.world_size > 1:
+                dist.all_reduce(
+                    local_used, op=dist.ReduceOp.MAX, async_op=False
+                )
+                self.stats.allreduce_calls += 1
+                self.stats.allreduce_bytes += (
+                    local_used.numel() * local_used.element_size()
+                )
             bucket.flat.zero_()
             for parameter, (start, end) in zip(bucket.params, bucket.slots):
                 if parameter.grad is not None:
@@ -573,11 +648,17 @@ class DistributedDataParallel(nn.Module):
                     bucket.flat.numel() * bucket.flat.element_size()
                 )
             bucket.flat.div_(self.world_size)
-            for parameter, (start, end) in zip(bucket.params, bucket.slots):
-                if parameter.grad is not None:
-                    parameter.grad.copy_(
-                        bucket.flat[start:end].view_as(parameter.grad)
-                    )
+            for index, (
+                parameter,
+                (start, end),
+            ) in enumerate(zip(bucket.params, bucket.slots)):
+                if not bool(local_used[index].item()):
+                    continue
+                if parameter.grad is None:
+                    parameter.grad = torch.empty_like(parameter)
+                parameter.grad.copy_(
+                    bucket.flat[start:end].view_as(parameter.grad)
+                )
         self._reset_buckets()
 
 
@@ -751,8 +832,8 @@ def worker(rank: int, config_dict: dict[str, Any], out_dir: str) -> None:
                     loss.backward()
                 losses.append(loss.detach())
 
-            none_grad_names = _missing_grad_params(ddp.module)
             ddp.sync_grads()
+            none_grad_names = _missing_grad_params(ddp.module)
             optimizer.step()
 
             records.append(
@@ -797,7 +878,9 @@ def worker(rank: int, config_dict: dict[str, Any], out_dir: str) -> None:
             "train_seconds": train_seconds,
         }
         temporary = output / f"rank-{rank}.json.tmp"
-        temporary.write_text(json.dumps(payload, indent=2) + "\n")
+        temporary.write_text(
+            json.dumps(payload, indent=2, allow_nan=False) + "\n"
+        )
         os.replace(temporary, output / f"rank-{rank}.json")
     finally:
         if dist.is_initialized():
@@ -856,10 +939,18 @@ def mean_rank_loss(run: DDPRun, step: int) -> float:
     ) / run.config.world_size
 
 
+def _finite_max(values: Sequence[float]) -> float:
+    if any(not math.isfinite(value) for value in values):
+        return math.inf
+    return max(values, default=0.0)
+
+
 def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
     config = run.config
     if config.steps != len(reference.records):
         raise RuntimeError("reference and DDP step counts differ")
+    if len(run.rank_payloads) != config.world_size:
+        raise RuntimeError("rank payload count does not match world_size")
 
     tolerance = 1e-12 if config.dtype == "float64" else 1e-6
     replica_equal: list[bool] = []
@@ -891,14 +982,10 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
             )
         )
 
-    broadcast_ok = (
-        len(
-            {
-                payload["post_broadcast_hash"]
-                for payload in run.rank_payloads
-            }
-        )
-        == 1
+    source_hash = run.rank_payloads[0]["pre_broadcast_hash"]
+    broadcast_ok = all(
+        payload["post_broadcast_hash"] == source_hash
+        for payload in run.rank_payloads
     )
     pre_hashes_differ = (
         len(
@@ -912,8 +999,14 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
     passed = (
         broadcast_ok
         and all(replica_equal)
-        and all(delta <= tolerance for delta in loss_deltas)
-        and all(delta <= tolerance for delta in param_deltas)
+        and all(
+            math.isfinite(delta) and delta <= tolerance
+            for delta in loss_deltas
+        )
+        and all(
+            math.isfinite(delta) and delta <= tolerance
+            for delta in param_deltas
+        )
     )
     return Comparison(
         replica_equal=replica_equal,
@@ -922,8 +1015,8 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
         broadcast_ok=broadcast_ok,
         pre_hashes_differ=pre_hashes_differ,
         passed=passed,
-        max_loss_delta=max(loss_deltas, default=0.0),
-        max_param_delta=max(param_deltas, default=0.0),
+        max_loss_delta=_finite_max(loss_deltas),
+        max_param_delta=_finite_max(param_deltas),
     )
 
 
@@ -1181,6 +1274,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         parser.error(str(exc))
 
     if args.benchmark:
+        if config.steps < 1:
+            parser.error("--benchmark requires --steps >= 1")
         return run_benchmark(config)
     return run_demo(config)
 

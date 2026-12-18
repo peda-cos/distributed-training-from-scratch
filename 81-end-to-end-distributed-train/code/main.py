@@ -315,8 +315,21 @@ class RunConfig:
             raise ValueError("seed must be a non-negative integer")
         if type(self.data_seed) is not int or self.data_seed < 0:
             raise ValueError("data_seed must be a non-negative integer")
-        if self.lr <= 0:
-            raise ValueError("lr must be positive")
+        if (
+            (self.batch_size - 1) * BATCH_PHASE_STRIDE + SEQ_LEN
+            >= CORPUS_TOKENS
+        ):
+            raise ValueError(
+                f"batch_size {self.batch_size} does not fit in the corpus"
+            )
+        if isinstance(self.lr, bool) or not isinstance(self.lr, (int, float)):
+            raise ValueError("lr must be a positive finite number")
+        try:
+            lr_value = float(self.lr)
+        except OverflowError as exc:
+            raise ValueError("lr must be a positive finite number") from exc
+        if not math.isfinite(lr_value) or lr_value <= 0:
+            raise ValueError("lr must be a positive finite number")
         if self.backend not in ("gloo", "nccl"):
             raise ValueError(f"unsupported backend {self.backend!r}")
         if self.device not in ("cpu", "cuda"):
@@ -370,6 +383,8 @@ def shard_spec(total_numel: int, world_size: int, rank: int) -> ShardSpec:
         raise ValueError("total_numel must be a positive integer")
     if type(world_size) is not int or world_size < 1:
         raise ValueError("world_size must be a positive integer")
+    if total_numel < world_size:
+        raise ValueError("total_numel must be at least world_size")
     if type(rank) is not int or not 0 <= rank < world_size:
         raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
     shard_numel = ceil_div(total_numel, world_size)
@@ -497,14 +512,47 @@ class Zero1Optimizer:
         eps: float = 1e-8,
         weight_decay: float = 0.0,
     ) -> None:
+        if isinstance(lr, bool) or not isinstance(lr, (int, float)):
+            raise ValueError("lr must be a non-negative finite number")
+        try:
+            lr_value = float(lr)
+            beta1, beta2 = (float(value) for value in betas)
+            eps_value = float(eps)
+            weight_decay_value = float(weight_decay)
+        except (TypeError, ValueError, OverflowError) as exc:
+            raise ValueError(
+                "optimizer hyperparameters must be finite numbers"
+            ) from exc
+        if not math.isfinite(lr_value) or lr_value < 0:
+            raise ValueError("lr must be a non-negative finite number")
+        if not (math.isfinite(beta1) and 0 <= beta1 < 1):
+            raise ValueError("beta1 must be in [0, 1)")
+        if not (math.isfinite(beta2) and 0 <= beta2 < 1):
+            raise ValueError("beta2 must be in [0, 1)")
+        if not math.isfinite(eps_value) or eps_value <= 0:
+            raise ValueError("eps must be a positive finite number")
+        if not math.isfinite(weight_decay_value) or weight_decay_value < 0:
+            raise ValueError("weight_decay must be a non-negative finite number")
+        params = _parameter_list(model)
+        frozen = [
+            name
+            for name, parameter in model.named_parameters()
+            if not parameter.requires_grad
+        ]
+        if frozen:
+            raise ValueError(
+                f"Zero1Optimizer requires trainable parameters, frozen: {frozen}"
+            )
         self.model = model
         self.rank = rank
         self.world_size = world_size
-        self.lr = lr
-        self.betas = betas
-        self.eps = eps
-        self.weight_decay = weight_decay
-        self.params = _parameter_list(model)
+        self.lr = lr_value
+        self.betas = (beta1, beta2)
+        self.eps = eps_value
+        self.weight_decay = weight_decay_value
+        self.params = params
+        self._param_ids = tuple(id(parameter) for parameter in params)
+        self._param_shapes = tuple(tuple(parameter.shape) for parameter in params)
         self.compute_dtype = self.params[0].dtype
         self.device = self.params[0].device
         self.total_numel = sum(parameter.numel() for parameter in self.params)
@@ -539,8 +587,38 @@ class Zero1Optimizer:
                 "process group rank/world does not match the optimizer"
             )
 
+    def _validate_model(self) -> None:
+        params = list(self.model.parameters())
+        if len(params) != len(self.params):
+            raise RuntimeError("model parameter count changed after optimizer construction")
+        total = sum(parameter.numel() for parameter in params)
+        if total != self.total_numel:
+            raise RuntimeError("model parameter size changed after optimizer construction")
+        if tuple(id(parameter) for parameter in params) != self._param_ids:
+            raise RuntimeError("model parameter identity or order changed")
+        if tuple(tuple(parameter.shape) for parameter in params) != self._param_shapes:
+            raise RuntimeError("model parameter shapes changed after optimizer construction")
+        for parameter in params:
+            if parameter.dtype != self.compute_dtype:
+                raise RuntimeError("model parameter dtype changed after optimizer construction")
+            if parameter.device != self.device:
+                raise RuntimeError("model parameter device changed after optimizer construction")
+            if not parameter.requires_grad:
+                raise RuntimeError("model parameter became frozen after optimizer construction")
+
+    def assert_finite(self, rank: int, step: int) -> None:
+        for name in ("master", "exp_avg", "exp_avg_sq"):
+            tensor = getattr(self, name)
+            if not bool(torch.isfinite(tensor).all()):
+                raise FloatingPointError(
+                    f"non-finite optimizer state {name} at rank={rank} step={step}"
+                )
+
     def step(self) -> None:
-        if self.world_size > 1:
+        self._validate_model()
+        if self.world_size > 1 or (
+            dist.is_available() and dist.is_initialized()
+        ):
             self._require_group()
         grad_flat = flatten_grads(self.model)
         grad_padded = pad_flat(grad_flat, self.spec)
@@ -853,6 +931,17 @@ class ShardManifest:
             raise ManifestError("step must be a non-negative integer")
         if type(self.param_numel) is not int or self.param_numel < 1:
             raise ManifestError("param_numel must be a positive integer")
+        if type(self.shard_numel) is not int or self.shard_numel < 1:
+            raise ManifestError("shard_numel must be a positive integer")
+        if (
+            type(self.optimizer_bytes_per_rank) is not int
+            or self.optimizer_bytes_per_rank < 1
+        ):
+            raise ManifestError(
+                "optimizer_bytes_per_rank must be a positive integer"
+            )
+        if type(self.adam_step) is not int or self.adam_step < 1:
+            raise ManifestError("adam_step must be a positive integer")
         if self.param_numel < self.world_size:
             raise ManifestError("param_numel must be at least world_size")
         expected_shard = ceil_div(self.param_numel, self.world_size)
@@ -864,9 +953,12 @@ class ShardManifest:
             raise ManifestError(
                 "optimizer_bytes_per_rank must be 12 * shard_numel"
             )
-        if type(self.adam_step) is not int or self.adam_step < 1:
-            raise ManifestError("adam_step must be a positive integer")
-        entries = tuple(self.shards)
+        try:
+            entries = tuple(self.shards)
+        except TypeError as exc:
+            raise ManifestError("shards must be an iterable of ShardEntry") from exc
+        if any(not isinstance(entry, ShardEntry) for entry in entries):
+            raise ManifestError("shards must contain ShardEntry objects")
         if len(entries) != self.world_size:
             raise ManifestError(
                 f"manifest needs {self.world_size} shards, got {len(entries)}"
@@ -909,7 +1001,7 @@ class ShardManifest:
     def from_json(cls, raw: bytes) -> ShardManifest:
         try:
             payload = json.loads(raw.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise ManifestError(f"invalid manifest JSON: {exc}") from exc
         if not isinstance(payload, dict):
             raise ManifestError("manifest must be a JSON object")
@@ -927,7 +1019,10 @@ class ShardManifest:
             raise ManifestError(
                 f"manifest fields must be {sorted(required)}"
             )
-        if payload["schema_version"] != SCHEMA_VERSION:
+        schema_version = _json_int(
+            payload["schema_version"], "schema_version", 0
+        )
+        if schema_version != SCHEMA_VERSION:
             raise ManifestError("unsupported manifest schema_version")
         shards_payload = payload["shards"]
         if not isinstance(shards_payload, list):
@@ -968,10 +1063,80 @@ class LoadedCheckpoint:
         return values
 
 
-def _step_dir(root: Path, step: int) -> Path:
+def _step_dir_name(step: int) -> str:
     if type(step) is not int or step < 0:
         raise ValueError("step must be a non-negative integer")
-    return root / f"step-{step:08d}"
+    return f"step-{step:08d}"
+
+
+def _step_dir(root: Path, step: int) -> Path:
+    return root / _step_dir_name(step)
+
+
+def _canonical_step(path: Path) -> int | None:
+    match = STEP_DIR_RE.fullmatch(path.name)
+    if match is None:
+        return None
+    step = int(match.group(1))
+    if path.name != _step_dir_name(step):
+        return None
+    return step
+
+
+def _committed_step_dirs(root: Path) -> list[tuple[int, Path]]:
+    if not root.is_dir():
+        return []
+    committed: list[tuple[int, Path]] = []
+    for child in root.iterdir():
+        step = _canonical_step(child)
+        if (
+            step is None
+            or child.is_symlink()
+            or not child.is_dir()
+            or not (child / MANIFEST_NAME).is_file()
+        ):
+            continue
+        committed.append((step, child))
+    committed.sort(key=lambda item: item[0])
+    return committed
+
+
+def _mkdir_durable(path: Path, *, reject_symlink_leaf: bool = False) -> None:
+    if reject_symlink_leaf and path.is_symlink():
+        raise CheckpointError(f"checkpoint path must not be a symlink: {path}")
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        if current.is_symlink():
+            raise CheckpointError(
+                f"checkpoint path component must not be a symlink: {current}"
+            )
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    if not current.is_dir():
+        raise CheckpointError(f"checkpoint path is not a directory: {current}")
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if directory.is_symlink() or not directory.is_dir():
+                raise CheckpointError(
+                    f"checkpoint path is not a directory: {directory}"
+                ) from None
+        _fsync_dir(directory.parent)
+    if reject_symlink_leaf and path.is_symlink():
+        raise CheckpointError(f"checkpoint path must not be a symlink: {path}")
+
+
+def _assert_step_not_older_than_committed(root: Path, step: int) -> None:
+    committed = _committed_step_dirs(root)
+    newer = [saved for saved, _ in committed if saved > step]
+    if newer:
+        raise CheckpointError(
+            f"step {step} is older than committed step {max(newer)}"
+        )
 
 
 def _shard_header(
@@ -1003,7 +1168,8 @@ def _serialize_shard(state: RankState, step: int, offset: int) -> bytes:
 
 def _clear_shard_files(directory: Path) -> None:
     for path in directory.glob("rank*.bin*"):
-        path.unlink()
+        if path.is_file() or path.is_symlink():
+            path.unlink()
 
 
 def write_rank_shard(
@@ -1031,11 +1197,16 @@ def write_rank_shard(
         )
     root = Path(directory)
     step_dir = _step_dir(root, step)
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
     if (step_dir / MANIFEST_NAME).exists():
         raise CheckpointExistsError(
             f"checkpoint already committed for step {step} at {step_dir}"
         )
-    step_dir.mkdir(parents=True, exist_ok=True)
+    if step_dir.exists() and not step_dir.is_dir():
+        raise CheckpointError(f"step path is not a directory: {step_dir}")
+    _assert_step_not_older_than_committed(root, step)
+    _mkdir_durable(step_dir, reject_symlink_leaf=True)
     offset = sum(lengths[: state.rank])
     final_path = step_dir / f"rank{state.rank}.bin"
     temporary = step_dir / f"rank{state.rank}.bin.tmp"
@@ -1073,12 +1244,15 @@ def commit_manifest(
 
     root = Path(directory)
     step_dir = _step_dir(root, step)
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
     if (step_dir / MANIFEST_NAME).exists():
         raise CheckpointExistsError(
             f"checkpoint already committed for step {step} at {step_dir}"
         )
     if not step_dir.is_dir():
         raise CheckpointError(f"step directory does not exist: {step_dir}")
+    _assert_step_not_older_than_committed(root, step)
     if type(adam_step) is not int or adam_step < 1:
         raise ValueError("adam_step must be a positive integer")
     ordered = tuple(sorted(entries, key=lambda entry: entry.rank))
@@ -1148,11 +1322,17 @@ def save_sharded(
 
     root = Path(directory)
     step_dir = _step_dir(root, step)
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
     if (step_dir / MANIFEST_NAME).exists():
         raise CheckpointExistsError(
             f"checkpoint already committed for step {step} at {step_dir}"
         )
-    step_dir.mkdir(parents=True, exist_ok=True)
+    _mkdir_durable(root)
+    if step_dir.exists() and not step_dir.is_dir():
+        raise CheckpointError(f"step path is not a directory: {step_dir}")
+    _assert_step_not_older_than_committed(root, step)
+    _mkdir_durable(step_dir, reject_symlink_leaf=True)
     _clear_shard_files(step_dir)
 
     entries = [
@@ -1188,18 +1368,14 @@ def _resolve_checkpoint_dir(directory: str | Path) -> Path:
     root = Path(directory)
     if not root.exists():
         raise CheckpointError(f"checkpoint path does not exist: {root}")
-    if root.is_file():
+    if not root.is_dir():
         raise CheckpointError(f"checkpoint path is not a directory: {root}")
     if (root / MANIFEST_NAME).is_file():
         return root
-    candidates: list[tuple[int, Path]] = []
-    for child in root.iterdir():
-        match = STEP_DIR_RE.fullmatch(child.name)
-        if match and child.is_dir() and (child / MANIFEST_NAME).is_file():
-            candidates.append((int(match.group(1)), child))
-    if not candidates:
+    committed = _committed_step_dirs(root)
+    if not committed:
         raise CheckpointError(f"no committed checkpoint under {root}")
-    return max(candidates, key=lambda item: item[0])[1]
+    return committed[-1][1]
 
 
 def _header_int(header: dict[str, object], key: str, path: Path) -> int:
@@ -1232,7 +1408,7 @@ def _read_shard(
         raise ShardIntegrityError(f"{path.name}: shard header is truncated")
     try:
         header = json.loads(raw[12 : 12 + header_length].decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ShardIntegrityError(f"{path.name}: invalid shard header") from exc
     if not isinstance(header, dict):
         raise ShardIntegrityError(f"{path.name}: shard header is not an object")
@@ -1283,6 +1459,14 @@ def load_checkpoint(
         raise ValueError("expected_world_size must be a positive integer")
     step_dir = _resolve_checkpoint_dir(directory)
     manifest = _read_manifest(step_dir)
+    match = STEP_DIR_RE.fullmatch(step_dir.name)
+    if match is not None:
+        dir_step = int(match.group(1))
+        if step_dir.name != _step_dir_name(dir_step) or dir_step != manifest.step:
+            raise ManifestError(
+                f"checkpoint directory {step_dir.name} does not match "
+                f"manifest step {manifest.step}"
+            )
     if manifest.world_size != expected_world_size:
         raise WorldSizeMismatchError(
             f"checkpoint world_size={manifest.world_size} does not match "
@@ -1346,19 +1530,29 @@ class ReplicaDivergenceError(RuntimeError):
 
 
 def assert_finite(
-    loss: Tensor, model: nn.Module, rank: int, step: int
+    loss: Tensor,
+    model: nn.Module,
+    rank: int,
+    step: int,
+    optimizer: Zero1Optimizer | None = None,
 ) -> None:
     if not bool(torch.isfinite(loss.detach()).all()):
         raise FloatingPointError(
             f"non-finite loss at rank={rank} step={step}"
         )
     for name, parameter in model.named_parameters():
+        if not bool(torch.isfinite(parameter).all()):
+            raise FloatingPointError(
+                f"non-finite parameter {name} at rank={rank} step={step}"
+            )
         if parameter.grad is not None and not bool(
             torch.isfinite(parameter.grad).all()
         ):
             raise FloatingPointError(
                 f"non-finite gradient for {name} at rank={rank} step={step}"
             )
+    if optimizer is not None:
+        optimizer.assert_finite(rank, step)
 
 
 def _batch_loss(model: nn.Module, inputs: Tensor, targets: Tensor) -> Tensor:
@@ -1370,7 +1564,9 @@ def _batch_loss(model: nn.Module, inputs: Tensor, targets: Tensor) -> Tensor:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
-    temporary.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    temporary.write_text(
+        json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    )
     os.replace(temporary, path)
 
 
@@ -1395,7 +1591,7 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
         timeout=timedelta(seconds=COLLECTIVE_TIMEOUT_S),
     )
     try:
-        model = make_model(config.seed + rank)
+        model = make_model(config.seed + rank).to(device)
         pre_init_hash = state_digest(flatten_params(model))
         ddp = DDPBroadcast(model, rank, config.world_size)
         post_init_hash = state_digest(flatten_params(model))
@@ -1432,13 +1628,14 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
             optimizer.zero_grad()
             loss = _batch_loss(model, inputs, targets)
             loss.backward()
-            assert_finite(loss, model, rank, step)
+            assert_finite(loss, model, rank, step, optimizer)
             if step == 1:
                 memory = measure_memory(model, optimizer)
             optimizer.step()
 
             with torch.no_grad():
                 local_loss = _batch_loss(model, inputs, targets)
+            assert_finite(local_loss, model, rank, step, optimizer)
             global_loss = ddp.mean(float(local_loss.detach()))
 
             flat = flatten_params(model)
@@ -1539,16 +1736,42 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
             verify_resume(checkpoint_dir, snapshot, config.world_size)
         except Exception as exc:  # noqa: BLE001 - report and fail through the group
             resume_error = exc
-        resume_flag = torch.tensor(
-            1 if resume_error is None else 0,
-            dtype=torch.int32,
-            device=device,
+        error_text = (
+            ""
+            if resume_error is None
+            else f"{type(resume_error).__name__}: {resume_error}"
         )
-        dist.all_reduce(resume_flag, op=dist.ReduceOp.MIN)
-        if int(resume_flag.item()) != 1:
+        if config.world_size == 1:
+            failures = [(0, error_text)] if error_text else []
+        else:
+            error_bytes = error_text.encode("utf-8")[:4096]
+            error_buffer = torch.zeros(4096, dtype=torch.uint8, device=device)
+            if error_bytes:
+                error_buffer[: len(error_bytes)] = torch.tensor(
+                    list(error_bytes), dtype=torch.uint8, device=device
+                )
+            gathered_errors = [
+                torch.empty_like(error_buffer)
+                for _ in range(config.world_size)
+            ]
+            dist.all_gather(gathered_errors, error_buffer)
+            failures = [
+                (
+                    rank_index,
+                    bytes(buffer.tolist())
+                    .rstrip(b"\x00")
+                    .decode("utf-8", errors="replace"),
+                )
+                for rank_index, buffer in enumerate(gathered_errors)
+            ]
+            failures = [
+                (index, message) for index, message in failures if message
+            ]
+        if failures:
+            failing_rank, message = failures[0]
             raise CheckpointError(
-                f"resume verification failed on at least one rank: {resume_error}"
-            ) from resume_error
+                f"resume verification failed on rank {failing_rank}: {message}"
+            ) from (resume_error if failing_rank == rank else None)
 
         _write_json(
             run_path / f"rank-{rank}.json",
@@ -1595,6 +1818,29 @@ def run_distributed(
     return payloads
 
 
+def _finite_number(value: object) -> bool:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    try:
+        numeric = float(value)
+    except OverflowError:
+        return False
+    return math.isfinite(numeric)
+
+
+def _rank_state_finite_error(state: RankState) -> str | None:
+    for name in ("master_fp32", "exp_avg_fp32", "exp_avg_sq_fp32"):
+        values = getattr(state, name)
+        if not all(math.isfinite(float(value)) for value in values):
+            return f"{name} contains a non-finite value"
+    if not all(
+        math.isfinite(float(value[0]))
+        for value in struct.iter_unpack("<e", state.param_fp16)
+    ):
+        return "param_fp16 contains a non-finite value"
+    return None
+
+
 def validate_run(
     config: RunConfig,
     payloads: Sequence[dict[str, Any]],
@@ -1624,28 +1870,78 @@ def validate_run(
     if any(len(payload.get("records", [])) != config.steps for payload in ordered):
         return failures
 
-    reference = ordered[0].get("records", [])
-    if len(reference) == config.steps:
-        losses = [float(record["loss"]) for record in reference]
-        for step in range(1, len(losses)):
-            if losses[step] > losses[step - 1] + LOSS_NOISE_TOLERANCE:
+    records_by_rank = [payload.get("records", []) for payload in ordered]
+    invalid_steps: set[int] = set()
+    for rank, records in enumerate(records_by_rank):
+        for index, record in enumerate(records):
+            if not isinstance(record, dict):
+                failures.append(f"rank {rank} record {index + 1} is not an object")
+                invalid_steps.add(index)
+                continue
+            if record.get("step") != index + 1:
                 failures.append(
-                    f"loss not monotonic at step {step + 1}: "
-                    f"{losses[step]:.8f} > {losses[step - 1]:.8f}"
+                    f"rank {rank} step field {record.get('step')!r} "
+                    f"!= {index + 1}"
                 )
-        for index in range(len(reference)):
-            ranks = [payload["records"][index] for payload in ordered]
-            hashes = {record["param_hash"] for record in ranks}
-            norms = [float(record["param_norm"]) for record in ranks]
-            step_losses = [float(record["loss"]) for record in ranks]
-            if len(hashes) != 1:
-                failures.append(f"parameter hashes differ at step {index + 1}")
-            if max(norms) - min(norms) > 1e-12:
-                failures.append(f"parameter norms differ at step {index + 1}")
-            if max(step_losses) - min(step_losses) > 1e-6:
-                failures.append(f"losses differ across ranks at step {index + 1}")
-            if not all(record["replica_equal"] for record in ranks):
-                failures.append(f"replica flag false at step {index + 1}")
+                invalid_steps.add(index)
+            for field in ("loss", "param_norm"):
+                value = record.get(field)
+                if not _finite_number(value):
+                    failures.append(
+                        f"rank {rank} {field} is not finite at step {index + 1}"
+                    )
+                    invalid_steps.add(index)
+            param_hash = record.get("param_hash")
+            if not isinstance(param_hash, str) or not SHA256_RE.fullmatch(
+                param_hash
+            ):
+                failures.append(
+                    f"rank {rank} invalid param_hash at step {index + 1}"
+                )
+                invalid_steps.add(index)
+            if not isinstance(record.get("replica_equal"), bool):
+                failures.append(
+                    f"rank {rank} invalid replica_equal at step {index + 1}"
+                )
+                invalid_steps.add(index)
+
+    reference = records_by_rank[0] if records_by_rank else []
+    losses = [
+        float(record["loss"])
+        if isinstance(record, dict) and _finite_number(record.get("loss"))
+        else None
+        for record in reference
+    ]
+    for step in range(1, len(losses)):
+        previous = losses[step - 1]
+        current = losses[step]
+        if (
+            previous is not None
+            and current is not None
+            and step not in invalid_steps
+            and step - 1 not in invalid_steps
+            and current > previous + LOSS_NOISE_TOLERANCE
+        ):
+            failures.append(
+                f"loss not monotonic at step {step + 1}: "
+                f"{current:.8f} > {previous:.8f}"
+            )
+
+    for index in range(config.steps):
+        if index in invalid_steps:
+            continue
+        ranks = [records[index] for records in records_by_rank]
+        hashes = {record["param_hash"] for record in ranks}
+        norms = [float(record["param_norm"]) for record in ranks]
+        step_losses = [float(record["loss"]) for record in ranks]
+        if len(hashes) != 1:
+            failures.append(f"parameter hashes differ at step {index + 1}")
+        if max(norms) - min(norms) > 1e-12:
+            failures.append(f"parameter norms differ at step {index + 1}")
+        if max(step_losses) - min(step_losses) > 1e-6:
+            failures.append(f"losses differ across ranks at step {index + 1}")
+        if not all(record["replica_equal"] is True for record in ranks):
+            failures.append(f"replica flag false at step {index + 1}")
 
     expected_optimizer = 12 * PARAM_COUNT // config.world_size
     for payload in ordered:
@@ -1675,6 +1971,10 @@ def validate_run(
         failures.append("checkpoint shard count mismatch")
     if not (loaded.step_dir / MANIFEST_NAME).is_file():
         failures.append("checkpoint manifest is missing")
+    for state in loaded.ranks:
+        error = _rank_state_finite_error(state)
+        if error is not None:
+            failures.append(f"rank {state.rank} checkpoint {error}")
     return failures
 
 
@@ -1815,11 +2115,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             "world_size must divide the 30144 model parameters so the "
             "12P/N memory formula is exact"
         )
-    if config.device == "cuda" and not torch.cuda.is_available():
-        parser.error("--device cuda requested but CUDA is not available")
+    if config.device == "cuda":
+        if not torch.cuda.is_available():
+            parser.error("--device cuda requested but CUDA is not available")
+        if torch.cuda.device_count() < config.world_size:
+            parser.error(
+                f"--world-size {config.world_size} requires at least "
+                f"{config.world_size} CUDA devices"
+            )
 
     root = args.checkpoint_root
-    root.mkdir(parents=True, exist_ok=True)
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        parser.error(f"--checkpoint-root cannot be created: {exc}")
+    if not root.is_dir():
+        parser.error(f"--checkpoint-root is not a directory: {root}")
     run_dir = Path(tempfile.mkdtemp(prefix="run-", dir=root)).resolve()
     checkpoint_dir = run_dir / "checkpoint"
     print(

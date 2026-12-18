@@ -76,12 +76,23 @@ class RunConfig:
             raise ValueError("world_size must be at least 1")
         if self.steps < 0:
             raise ValueError("steps must not be negative")
-        if self.batch_size < 1:
-            raise ValueError("batch_size must be positive")
+        if not 1 <= self.batch_size <= DATASET_SIZE:
+            raise ValueError(
+                f"batch_size must be in [1, {DATASET_SIZE}]"
+            )
         if self.hidden_dim < 1:
             raise ValueError("hidden_dim must be positive")
-        if self.lr < 0:
-            raise ValueError("lr must not be negative")
+        if (
+            isinstance(self.lr, bool)
+            or not isinstance(self.lr, (int, float))
+        ):
+            raise ValueError("lr must be a non-negative finite number")
+        try:
+            lr_value = float(self.lr)
+        except OverflowError as exc:
+            raise ValueError("lr must be a non-negative finite number") from exc
+        if not math.isfinite(lr_value) or lr_value < 0:
+            raise ValueError("lr must be a non-negative finite number")
         if self.batch_size % self.world_size:
             raise ValueError("batch_size must be divisible by world_size")
         if self.dtype not in ("bf16", "fp32"):
@@ -490,17 +501,26 @@ class ZeroOptimizer:
         eps: float = 1e-8,
         weight_decay: float = 0.0,
     ) -> None:
-        if lr < 0:
-            raise ValueError("lr must not be negative")
+        if (
+            isinstance(lr, bool)
+            or not isinstance(lr, (int, float))
+        ):
+            raise ValueError("lr must be a non-negative finite number")
+        try:
+            lr_value = float(lr)
+        except OverflowError as exc:
+            raise ValueError("lr must be a non-negative finite number") from exc
+        if not math.isfinite(lr_value) or lr < 0:
+            raise ValueError("lr must be a non-negative finite number")
         beta1, beta2 = betas
-        if not 0 <= beta1 < 1:
+        if not (math.isfinite(beta1) and 0 <= beta1 < 1):
             raise ValueError("beta1 must be in [0, 1)")
-        if not 0 <= beta2 < 1:
+        if not (math.isfinite(beta2) and 0 <= beta2 < 1):
             raise ValueError("beta2 must be in [0, 1)")
-        if eps <= 0:
-            raise ValueError("eps must be positive")
-        if weight_decay < 0:
-            raise ValueError("weight_decay must not be negative")
+        if not math.isfinite(eps) or eps <= 0:
+            raise ValueError("eps must be a positive finite number")
+        if not math.isfinite(weight_decay) or weight_decay < 0:
+            raise ValueError("weight_decay must be a non-negative finite number")
 
         params = _parameter_list(model)
         frozen = [name for name, parameter in model.named_parameters() if not parameter.requires_grad]
@@ -521,6 +541,8 @@ class ZeroOptimizer:
         self.total_numel = flat.numel()
         self.spec = shard_spec(self.total_numel, world_size, rank)
         self._param_count = len(params)
+        self._param_ids = tuple(id(parameter) for parameter in params)
+        self._param_shapes = tuple(tuple(parameter.shape) for parameter in params)
 
         if dist.is_available() and dist.is_initialized():
             if dist.get_world_size() != world_size:
@@ -551,6 +573,10 @@ class ZeroOptimizer:
         total = sum(parameter.numel() for parameter in params)
         if total != self.total_numel:
             raise RuntimeError("model parameter size changed after optimizer construction")
+        if tuple(id(parameter) for parameter in params) != self._param_ids:
+            raise RuntimeError("model parameter identity or order changed")
+        if tuple(tuple(parameter.shape) for parameter in params) != self._param_shapes:
+            raise RuntimeError("model parameter shapes changed after optimizer construction")
         for parameter in params:
             if parameter.dtype != self.compute_dtype:
                 raise RuntimeError("model parameter dtype changed after optimizer construction")
@@ -574,7 +600,9 @@ class ZeroOptimizer:
 
     def step(self) -> None:
         self._validate_model()
-        if self.world_size > 1:
+        if self.world_size > 1 or (
+            dist.is_available() and dist.is_initialized()
+        ):
             self._require_group()
 
         grad_flat = flatten_grads(self.model)
@@ -757,17 +785,22 @@ class ZeroRun:
             for step in range(self.config.steps)
         ]
 
+    def _first_payload(self) -> dict[str, Any]:
+        if not self.rank_payloads:
+            raise RuntimeError("run has no rank payloads")
+        return self.rank_payloads[0]
+
     @property
     def memory(self) -> dict[str, int]:
-        return self.rank_payloads[0]["memory"]
+        return self._first_payload()["memory"]
 
     @property
     def comm(self) -> dict[str, int]:
-        return self.rank_payloads[0]["comm"]
+        return self._first_payload()["comm"]
 
     @property
     def spec(self) -> dict[str, int]:
-        return self.rank_payloads[0]["spec"]
+        return self._first_payload()["spec"]
 
 
 @dataclass
@@ -783,7 +816,9 @@ class Comparison:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     temporary = path.with_suffix(".json.tmp")
-    temporary.write_text(json.dumps(payload, indent=2) + "\n")
+    temporary.write_text(
+        json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    )
     os.replace(temporary, path)
 
 
@@ -916,12 +951,33 @@ def run_zero(config: RunConfig) -> ZeroRun:
     )
 
 
+def _finite_max(values: Sequence[float]) -> float:
+    if any(not math.isfinite(value) for value in values):
+        return math.inf
+    return max(values, default=0.0)
+
+
 def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
     config = run.config
+    if config != reference.config:
+        raise ValueError("run and reference configs differ")
     if config.steps != len(reference.records):
         raise RuntimeError("reference and Zero step counts differ")
     if len(run.rank_payloads) != config.world_size:
         raise RuntimeError("rank payload count does not match world_size")
+    if len(run.params_by_rank) != config.world_size:
+        raise RuntimeError("parameter history count does not match world_size")
+    if any(len(payload.get("records", [])) != config.steps for payload in run.rank_payloads):
+        raise RuntimeError("rank record count does not match config steps")
+    if reference.params.ndim != 2 or reference.params.shape[0] != config.steps + 1:
+        raise RuntimeError("reference parameter history has an invalid shape")
+    expected_shape = tuple(reference.params.shape)
+    for history in run.params_by_rank:
+        if tuple(history.shape) != expected_shape:
+            raise RuntimeError(
+                f"rank parameter history shape {tuple(history.shape)} "
+                f"!= reference shape {expected_shape}"
+            )
 
     loss_deltas: list[float] = []
     param_deltas: list[float] = []
@@ -929,8 +985,9 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
     losses = run.mean_losses
 
     for step in range(config.steps):
+        loss_delta = abs(losses[step] - reference.records[step]["loss"])
         loss_deltas.append(
-            abs(losses[step] - reference.records[step]["loss"])
+            loss_delta if math.isfinite(loss_delta) else math.inf
         )
         replica_equal.append(
             all(
@@ -941,33 +998,41 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
                 for rank in range(config.world_size)
             )
         )
-        param_deltas.append(
-            max(
-                (
-                    run.params_by_rank[rank][step + 1]
-                    - reference.params[step + 1]
-                )
-                .abs()
-                .max()
-                .item()
-                for rank in range(config.world_size)
-            )
-        )
+        step_param_deltas: list[float] = []
+        for rank in range(config.world_size):
+            difference = (
+                run.params_by_rank[rank][step + 1]
+                - reference.params[step + 1]
+            ).abs()
+            if not bool(torch.isfinite(difference).all()):
+                step_param_deltas.append(math.inf)
+            else:
+                step_param_deltas.append(float(difference.max().item()))
+        param_deltas.append(_finite_max(step_param_deltas))
 
-    if config.steps < 6:
+    finite_losses = all(math.isfinite(value) for value in losses)
+    if not finite_losses:
+        loss_decreased = False
+    elif config.steps < 6:
         loss_decreased = True
     else:
         first = sum(losses[:3]) / 3
         last = sum(losses[-3:]) / 3
         loss_decreased = last < first
 
-    max_loss_delta = max(loss_deltas, default=0.0)
-    max_param_delta = max(param_deltas, default=0.0)
+    max_loss_delta = _finite_max(loss_deltas)
+    max_param_delta = _finite_max(param_deltas)
     loss_tolerance = LOSS_TOLERANCE[config.torch_dtype]
     param_tolerance = PARAM_TOLERANCE[config.torch_dtype]
     passed = (
-        max_loss_delta <= loss_tolerance
-        and max_param_delta <= param_tolerance
+        all(
+            math.isfinite(delta) and delta <= loss_tolerance
+            for delta in loss_deltas
+        )
+        and all(
+            math.isfinite(delta) and delta <= param_tolerance
+            for delta in param_deltas
+        )
         and all(replica_equal)
         and loss_decreased
     )
@@ -988,6 +1053,8 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
 
 
 def shard_ranges(run: ZeroRun) -> list[tuple[int, int]]:
+    if not run.rank_payloads:
+        raise RuntimeError("run has no rank payloads")
     return [
         (payload["spec"]["start"], payload["spec"]["end"])
         for payload in run.rank_payloads

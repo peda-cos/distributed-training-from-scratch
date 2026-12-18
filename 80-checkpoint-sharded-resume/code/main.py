@@ -261,7 +261,7 @@ class ShardManifest:
     def from_json(cls, text: str | bytes) -> ShardManifest:
         try:
             payload = json.loads(text)
-        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+        except (ValueError, RecursionError) as exc:
             raise ManifestError(f"invalid manifest JSON: {exc}") from exc
         if not isinstance(payload, dict):
             raise ManifestError("manifest must be a JSON object")
@@ -412,6 +412,51 @@ def _fsync_dir(directory: Path) -> None:
         os.close(descriptor)
 
 
+def _step_dir_name(step: int) -> str:
+    if type(step) is not int or step < 0:
+        raise ValueError("step must be an integer >= 0")
+    return f"step-{step:08d}"
+
+
+def _canonical_step(path: Path) -> int | None:
+    match = STEP_DIR_RE.fullmatch(path.name)
+    if match is None:
+        return None
+    step = int(match.group(1))
+    if path.name != _step_dir_name(step):
+        return None
+    return step
+
+
+def _mkdir_durable(path: Path, *, reject_symlink_leaf: bool = False) -> None:
+    if reject_symlink_leaf and path.is_symlink():
+        raise CheckpointError(f"checkpoint path must not be a symlink: {path}")
+    missing: list[Path] = []
+    current = path
+    while not current.exists():
+        if current.is_symlink():
+            raise CheckpointError(
+                f"checkpoint path component must not be a symlink: {current}"
+            )
+        missing.append(current)
+        if current.parent == current:
+            break
+        current = current.parent
+    if not current.is_dir():
+        raise CheckpointError(f"checkpoint path is not a directory: {current}")
+    for directory in reversed(missing):
+        try:
+            directory.mkdir()
+        except FileExistsError:
+            if directory.is_symlink() or not directory.is_dir():
+                raise CheckpointError(
+                    f"checkpoint path is not a directory: {directory}"
+                ) from None
+        _fsync_dir(directory.parent)
+    if reject_symlink_leaf and path.is_symlink():
+        raise CheckpointError(f"checkpoint path must not be a symlink: {path}")
+
+
 def _clean_uncommitted(step_dir: Path) -> None:
     for pattern in ("rank*.bin", "*.tmp"):
         for path in step_dir.glob(pattern):
@@ -420,14 +465,20 @@ def _clean_uncommitted(step_dir: Path) -> None:
 
 
 def _committed_step_dirs(root: Path) -> list[tuple[int, Path]]:
+    if not root.is_dir():
+        return []
     committed: list[tuple[int, Path]] = []
     for child in root.iterdir():
-        match = STEP_DIR_RE.fullmatch(child.name)
-        if match is None or child.is_symlink() or not child.is_dir():
+        step = _canonical_step(child)
+        if (
+            step is None
+            or child.is_symlink()
+            or not child.is_dir()
+        ):
             continue
         if (child / MANIFEST_NAME).is_file():
-            committed.append((int(match.group(1)), child))
-    committed.sort(key=lambda item: (item[0], item[1].name))
+            committed.append((step, child))
+    committed.sort(key=lambda item: item[0])
     return committed
 
 
@@ -505,7 +556,7 @@ def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankS
         raise ShardIntegrityError(f"{path.name}: shard header is truncated")
     try:
         header = json.loads(raw[len(MAGIC) + 4 : header_end])
-    except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise ShardIntegrityError(f"{path.name}: invalid shard header JSON") from exc
     if not isinstance(header, dict):
         raise ShardIntegrityError(f"{path.name}: shard header must be an object")
@@ -633,17 +684,29 @@ def save_sharded(
         raise ValueError("all ranks must have the same Adam step")
 
     root = Path(directory)
-    root.mkdir(parents=True, exist_ok=True)
-    _fsync_dir(root)
-
-    step_dir = root / f"step-{step:08d}"
+    step_dir = root / _step_dir_name(step)
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
+    if (step_dir / MANIFEST_NAME).exists():
+        raise CheckpointExistsError(
+            f"checkpoint already committed for step {step} at {step_dir}"
+        )
+    _mkdir_durable(root)
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
     if (step_dir / MANIFEST_NAME).exists():
         raise CheckpointExistsError(
             f"checkpoint already committed for step {step} at {step_dir}"
         )
     if step_dir.exists() and not step_dir.is_dir():
         raise CheckpointError(f"step path is not a directory: {step_dir}")
-    step_dir.mkdir(parents=True, exist_ok=True)
+    committed = _committed_step_dirs(root)
+    newer = [saved for saved, _ in committed if saved > step]
+    if newer:
+        raise CheckpointError(
+            f"step {step} is older than committed step {max(newer)}"
+        )
+    _mkdir_durable(step_dir, reject_symlink_leaf=True)
     _clean_uncommitted(step_dir)
     _fsync_dir(root)
 
@@ -697,6 +760,17 @@ def load_sharded(directory: str | Path, expected_world_size: int) -> LoadedCheck
         raise ValueError("expected_world_size must be an integer >= 1")
     checkpoint_dir = _resolve_checkpoint_dir(directory)
     manifest = _read_manifest(checkpoint_dir)
+    match = STEP_DIR_RE.fullmatch(checkpoint_dir.name)
+    if match is not None:
+        dir_step = int(match.group(1))
+        if (
+            checkpoint_dir.name != _step_dir_name(dir_step)
+            or dir_step != manifest.step
+        ):
+            raise ManifestError(
+                f"checkpoint directory {checkpoint_dir.name} does not match "
+                f"manifest step {manifest.step}"
+            )
     if manifest.world_size != expected_world_size:
         raise WorldSizeMismatchError(
             f"checkpoint world_size={manifest.world_size} does not match "
@@ -780,8 +854,15 @@ def make_training_state(total_numel: int) -> TrainingState:
 def train_steps(state: TrainingState, steps: int, *, lr: float = 0.01) -> TrainingState:
     if type(steps) is not int or steps < 0:
         raise ValueError("steps must be an integer >= 0")
-    if not isinstance(lr, (int, float)) or not math.isfinite(lr) or lr <= 0:
+    if isinstance(lr, bool) or not isinstance(lr, (int, float)):
         raise ValueError("lr must be a positive finite number")
+    try:
+        lr_value = float(lr)
+    except OverflowError as exc:
+        raise ValueError("lr must be a positive finite number") from exc
+    if not math.isfinite(lr_value) or lr_value <= 0:
+        raise ValueError("lr must be a positive finite number")
+    lr = lr_value
     master = array("f", state.master_fp32)
     exp_avg = array("f", state.exp_avg_fp32)
     exp_avg_sq = array("f", state.exp_avg_sq_fp32)
@@ -982,7 +1063,12 @@ def build_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
-    return run_demo(build_parser().parse_args(argv))
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    try:
+        return run_demo(args)
+    except ValueError as exc:
+        parser.error(str(exc))
 
 
 if __name__ == "__main__":

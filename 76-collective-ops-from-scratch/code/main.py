@@ -8,6 +8,7 @@ the test suite against torch.distributed with the gloo backend.
 from __future__ import annotations
 
 import io
+import math
 import multiprocessing as mp
 import os
 import platform
@@ -102,17 +103,16 @@ class Mesh:
         _validate_world(rank, world_size)
         if inbox is None:
             raise ValueError("inbox queue is required")
-        if recv_timeout_s <= 0:
-            raise ValueError("recv_timeout_s must be positive")
+        recv_timeout_s = _validate_timeout(recv_timeout_s, "recv_timeout_s")
         expected = set(range(world_size)) - {rank}
+        for dst in outboxes:
+            if type(dst) is not int:
+                raise TypeError(f"destination must be int, got {type(dst)!r}")
         if set(outboxes) != expected:
             raise ValueError(
                 f"outboxes must target every rank except {rank}; "
                 f"got {sorted(outboxes)}"
             )
-        for dst in outboxes:
-            if not isinstance(dst, int):
-                raise TypeError(f"destination must be int, got {type(dst)!r}")
         self.rank = rank
         self.world_size = world_size
         self.recv_timeout_s = float(recv_timeout_s)
@@ -126,6 +126,8 @@ class Mesh:
     def send(self, dst: int, tensor: Tensor, tag: str = "") -> None:
         if not isinstance(tag, str):
             raise TypeError("tag must be a string")
+        if type(dst) is not int:
+            raise TypeError("destination must be int")
         if dst not in self._outboxes:
             raise ValueError(f"rank {self.rank} has no channel to rank {dst}")
         if not isinstance(tensor, torch.Tensor):
@@ -136,7 +138,7 @@ class Mesh:
         self.stats.targets.add((self.rank, dst))
 
     def recv(self, src: int, tag: str | None = None) -> Tensor:
-        if not isinstance(src, int) or not 0 <= src < self.world_size:
+        if type(src) is not int or not 0 <= src < self.world_size:
             raise ValueError(f"invalid source rank {src!r}")
         if src == self.rank:
             raise ValueError("a rank cannot receive from itself")
@@ -162,7 +164,7 @@ class Mesh:
                     f"rank {self.rank} got malformed message from queue: {message!r}"
                 )
             msg_src, msg_tag, msg_blob = message
-            if not isinstance(msg_src, int) or not 0 <= msg_src < self.world_size:
+            if type(msg_src) is not int or not 0 <= msg_src < self.world_size:
                 raise ProtocolError(
                     f"rank {self.rank} got invalid source {msg_src!r}"
                 )
@@ -209,6 +211,18 @@ class RunResult:
     outputs: list[Tensor]
     stats: list[MeshStats]
     elapsed_s: float
+
+
+def _validate_timeout(value: object, name: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError(f"{name} must be a positive finite number")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError(f"{name} must be a positive finite number") from exc
+    if not math.isfinite(numeric) or numeric <= 0:
+        raise ValueError(f"{name} must be a positive finite number")
+    return numeric
 
 
 def _validate_world(rank: int, world_size: int) -> None:
@@ -457,10 +471,15 @@ def _collective_worker(
 
 
 def _terminate_processes(processes: Sequence[Any]) -> None:
-    for process in processes:
+    started = [
+        process
+        for process in processes
+        if getattr(process, "pid", None) is not None
+    ]
+    for process in started:
         if process.is_alive():
             process.terminate()
-    for process in processes:
+    for process in started:
         process.join(timeout=5)
         if process.is_alive():
             process.kill()
@@ -485,26 +504,60 @@ def _dispose_queues(queues: Sequence[Any], *, abort: bool) -> None:
                 pass
 
 
+def _wait_result(
+    result_q: Any,
+    processes: Sequence[Any],
+    deadline: float,
+    op: str,
+) -> Any | None:
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        try:
+            return result_q.get(timeout=min(remaining, 0.1))
+        except queue.Empty:
+            dead = [
+                (process.name, process.exitcode)
+                for process in processes
+                if getattr(process, "pid", None) is not None
+                and not process.is_alive()
+            ]
+            if not dead:
+                continue
+            try:
+                return result_q.get(timeout=0.05)
+            except queue.Empty:
+                raise RuntimeError(
+                    f"{op} workers exited before reporting results: {dead}"
+                ) from None
+
+
+def _join_processes(processes: Sequence[Any], deadline: float) -> None:
+    while time.monotonic() < deadline:
+        alive = [process for process in processes if process.is_alive()]
+        if not alive:
+            return
+        remaining = max(0.0, deadline - time.monotonic())
+        alive[0].join(timeout=min(0.05, remaining))
+
+
 def _collect_mesh_results(
-    result_q: Any, world_size: int, deadline: float, op: str
+    result_q: Any,
+    world_size: int,
+    deadline: float,
+    op: str,
+    processes: Sequence[Any],
 ) -> dict[int, dict[str, Any]]:
     results: dict[int, dict[str, Any]] = {}
     while len(results) < world_size:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
+        payload = _wait_result(result_q, processes, deadline, op)
+        if payload is None:
             raise CommTimeout(
                 f"{op} did not finish within the process deadline",
                 rank=-1,
                 src=-1,
             )
-        try:
-            payload = result_q.get(timeout=remaining)
-        except queue.Empty:
-            raise CommTimeout(
-                f"{op} did not finish within the process deadline",
-                rank=-1,
-                src=-1,
-            ) from None
         rank = payload["rank"]
         if not payload["ok"]:
             raise RuntimeError(f"rank {rank} failed:\n{payload['error']}")
@@ -529,8 +582,8 @@ def run_collective(
     _validate_inputs(inputs, world_size)
     if op == "broadcast":
         _validate_src(src, world_size)
-    if timeout_s <= 0:
-        raise ValueError("timeout_s must be positive")
+    recv_timeout_s = _validate_timeout(recv_timeout_s, "recv_timeout_s")
+    timeout_s = _validate_timeout(timeout_s, "timeout_s")
 
     ctx = mp.get_context("spawn")
     inboxes = [ctx.Queue() for _ in range(world_size)]
@@ -564,9 +617,10 @@ def run_collective(
     try:
         for process in processes:
             process.start()
-        results = _collect_mesh_results(result_q, world_size, deadline, op)
-        for process in processes:
-            process.join(timeout=10)
+        results = _collect_mesh_results(
+            result_q, world_size, deadline, op, processes
+        )
+        _join_processes(processes, deadline)
         alive = [process for process in processes if process.is_alive()]
         if alive:
             raise RuntimeError(
@@ -581,8 +635,10 @@ def run_collective(
         if failed:
             raise RuntimeError(f"{op} workers exited with errors: {failed}")
     except BaseException:
-        _terminate_processes(processes)
-        _dispose_queues(all_queues, abort=True)
+        try:
+            _terminate_processes(processes)
+        finally:
+            _dispose_queues(all_queues, abort=True)
         raise
     else:
         _dispose_queues(all_queues, abort=False)
@@ -702,20 +758,15 @@ def _gloo_reference(
             process.start()
         results: dict[int, Tensor] = {}
         while len(results) < world_size:
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
+            payload = _wait_result(result_q, processes, deadline, f"gloo {op}")
+            if payload is None:
                 raise RuntimeError(f"gloo {op} timed out")
-            try:
-                payload = result_q.get(timeout=remaining)
-            except queue.Empty:
-                raise RuntimeError(f"gloo {op} timed out") from None
             if not payload["ok"]:
                 raise RuntimeError(
                     f"gloo rank {payload['rank']} failed:\n{payload['error']}"
                 )
             results[payload["rank"]] = _decode_tensor(payload["output"])
-        for process in processes:
-            process.join(timeout=10)
+        _join_processes(processes, deadline)
         alive = [process for process in processes if process.is_alive()]
         if alive:
             raise RuntimeError(
@@ -729,8 +780,10 @@ def _gloo_reference(
         if failed:
             raise RuntimeError(f"gloo workers exited with errors: {failed}")
     except BaseException:
-        _terminate_processes(processes)
-        _dispose_queues([result_q], abort=True)
+        try:
+            _terminate_processes(processes)
+        finally:
+            _dispose_queues([result_q], abort=True)
         raise
     else:
         _dispose_queues([result_q], abort=False)
