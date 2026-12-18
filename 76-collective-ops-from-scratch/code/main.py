@@ -7,13 +7,15 @@ the test suite against torch.distributed with the gloo backend.
 
 from __future__ import annotations
 
-import io
+import ctypes
+import json
 import math
 import multiprocessing as mp
 import os
 import platform
 import queue
 import shutil
+import struct
 import tempfile
 import time
 import traceback
@@ -22,6 +24,7 @@ from collections import deque
 from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
+from functools import lru_cache
 from typing import Any, Callable, Literal, Sequence, TypedDict, cast
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
@@ -36,24 +39,73 @@ Tensor = torch.Tensor
 Message = tuple[int, str, bytes]
 
 
+_TENSOR_MAGIC = b"TNS1"
+_MAX_TENSOR_HEADER = 4096
+_TORCH_DTYPES = {
+    str(value).removeprefix("torch."): value
+    for value in vars(torch).values()
+    if isinstance(value, torch.dtype)
+}
+
+
 def _encode_tensor(tensor: Tensor) -> bytes:
-    buffer = io.BytesIO()
-    torch.save(tensor.detach().cpu(), buffer)
-    return buffer.getvalue()
+    cpu = tensor.detach().cpu().contiguous()
+    header = json.dumps(
+        {
+            "dtype": str(cpu.dtype).removeprefix("torch."),
+            "shape": list(cpu.shape),
+        },
+        separators=(",", ":"),
+    ).encode("utf-8")
+    if len(header) > _MAX_TENSOR_HEADER:
+        raise ValueError("tensor header is too large")
+    nbytes = cpu.numel() * cpu.element_size()
+    raw = ctypes.string_at(cpu.data_ptr(), nbytes) if nbytes else b""
+    return _TENSOR_MAGIC + struct.pack("<I", len(header)) + header + raw
 
 
 def _decode_tensor(blob: bytes) -> Tensor:
     if not isinstance(blob, (bytes, bytearray)):
         raise ProtocolError(f"expected tensor bytes, got {type(blob)!r}")
     try:
-        loaded = torch.load(
-            io.BytesIO(bytes(blob)), map_location="cpu", weights_only=True
-        )
+        if len(blob) < 8 or blob[:4] != _TENSOR_MAGIC:
+            raise ProtocolError("invalid tensor payload header")
+        header_length = struct.unpack_from("<I", blob, 4)[0]
+        if not 0 < header_length <= _MAX_TENSOR_HEADER:
+            raise ProtocolError("invalid tensor header length")
+        header_end = 8 + header_length
+        if header_end > len(blob):
+            raise ProtocolError("truncated tensor header")
+        header = json.loads(bytes(blob[8:header_end]).decode("utf-8"))
+        if not isinstance(header, dict) or set(header) != {"dtype", "shape"}:
+            raise ProtocolError("malformed tensor header")
+        dtype_name = header["dtype"]
+        if not isinstance(dtype_name, str):
+            raise ProtocolError("tensor dtype must be a string")
+        dtype = _TORCH_DTYPES.get(dtype_name)
+        if dtype is None:
+            raise ProtocolError(f"unsupported tensor dtype {dtype_name!r}")
+        shape = header["shape"]
+        if not isinstance(shape, list):
+            raise ProtocolError("tensor shape must be a list")
+        for dim in shape:
+            if isinstance(dim, bool) or not isinstance(dim, int) or dim < 0:
+                raise ProtocolError("tensor shape dimensions must be non-negative integers")
+        numel = math.prod(shape) if shape else 1
+        data = bytes(blob[header_end:])
+        expected = numel * dtype.itemsize
+        if len(data) != expected:
+            raise ProtocolError(
+                f"tensor payload has {len(data)} bytes, expected {expected}"
+            )
+        out = torch.empty(shape, dtype=dtype)
+        if expected:
+            ctypes.memmove(out.data_ptr(), data, expected)
+        return out
+    except ProtocolError:
+        raise
     except Exception as exc:
         raise ProtocolError(f"could not decode tensor payload: {exc}") from exc
-    if not isinstance(loaded, torch.Tensor):
-        raise ProtocolError(f"payload decoded to {type(loaded)!r}, not a tensor")
-    return loaded
 
 
 class CommError(RuntimeError):
@@ -293,11 +345,12 @@ def _chunk_sizes(total: int, parts: int) -> list[int]:
     return [base + (1 if i < extra else 0) for i in range(parts)]
 
 
-def _chunk_bounds(total: int, parts: int) -> list[int]:
+@lru_cache(maxsize=64)
+def _chunk_bounds(total: int, parts: int) -> tuple[int, ...]:
     bounds = [0]
     for size in _chunk_sizes(total, parts):
         bounds.append(bounds[-1] + size)
-    return bounds
+    return tuple(bounds)
 
 
 def _reduce_scatter_steps(
@@ -319,7 +372,7 @@ def _reduce_scatter_steps(
         recv_lo, recv_hi = bounds[recv_i], bounds[recv_i + 1]
         mesh.send(
             nxt,
-            buf[send_lo:send_hi].clone(),
+            buf[send_lo:send_hi],
             tag=f"{tag_prefix}:{step}:{send_i}",
         )
         got = mesh.recv(prev, tag=f"{tag_prefix}:{step}:{recv_i}")
@@ -375,7 +428,7 @@ def _ring_allgather_chunks(
             step,
             send_i,
             recv_i,
-            buf[send_lo:send_hi].clone(),
+            buf[send_lo:send_hi],
             tag_prefix,
         )
         if got.shape != buf[recv_lo:recv_hi].shape:

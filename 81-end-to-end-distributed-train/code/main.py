@@ -10,6 +10,7 @@ run reloads that checkpoint after step 20 and compares every byte.
 
 from __future__ import annotations
 
+import ctypes
 import hashlib
 import json
 import math
@@ -301,28 +302,42 @@ def _parameter_list(module: nn.Module) -> list[nn.Parameter]:
 
 def flatten_params(module: nn.Module) -> Tensor:
     parameters = _parameter_list(module)
-    return torch.cat(
-        [parameter.detach().reshape(-1) for parameter in parameters]
+    total = sum(parameter.numel() for parameter in parameters)
+    flat = torch.empty(
+        total, dtype=parameters[0].dtype, device=parameters[0].device
     )
+    offset = 0
+    with torch.no_grad():
+        for parameter in parameters:
+            end = offset + parameter.numel()
+            flat[offset:end].copy_(parameter.detach().reshape(-1))
+            offset = end
+    return flat
 
 
 def flatten_grads(module: nn.Module) -> Tensor:
-    pieces: list[Tensor] = []
-    for parameter in _parameter_list(module):
-        grad = parameter.grad
-        if grad is None:
-            pieces.append(torch.zeros_like(parameter).detach().reshape(-1))
-            continue
-        if grad.dtype != parameter.dtype:
-            raise ValueError(
-                f"gradient dtype {grad.dtype} does not match {parameter.dtype}"
-            )
-        if grad.device != parameter.device:
-            raise ValueError(
-                f"gradient device {grad.device} does not match {parameter.device}"
-            )
-        pieces.append(grad.detach().reshape(-1))
-    return torch.cat(pieces)
+    parameters = _parameter_list(module)
+    total = sum(parameter.numel() for parameter in parameters)
+    flat = torch.zeros(
+        total, dtype=parameters[0].dtype, device=parameters[0].device
+    )
+    offset = 0
+    with torch.no_grad():
+        for parameter in parameters:
+            grad = parameter.grad
+            end = offset + parameter.numel()
+            if grad is not None:
+                if grad.dtype != parameter.dtype:
+                    raise ValueError(
+                        f"gradient dtype {grad.dtype} does not match {parameter.dtype}"
+                    )
+                if grad.device != parameter.device:
+                    raise ValueError(
+                        f"gradient device {grad.device} does not match {parameter.device}"
+                    )
+                flat[offset:end].copy_(grad.detach().reshape(-1))
+            offset = end
+    return flat
 
 
 def unflatten_into(module: nn.Module, flat: Tensor) -> None:
@@ -349,6 +364,57 @@ def unflatten_into(module: nn.Module, flat: Tensor) -> None:
             offset += count
 
 
+def _tensor_bytes(tensor: Tensor) -> bytes:
+    cpu = tensor.detach().to("cpu").contiguous().reshape(-1)
+    if cpu.numel() == 0:
+        return b""
+    return ctypes.string_at(cpu.data_ptr(), cpu.numel() * cpu.element_size())
+
+
+def _fp32_le_bytes(tensor: Tensor) -> bytes:
+    cpu = tensor.detach().to(torch.float32).to("cpu").contiguous().reshape(-1)
+    if cpu.numel() == 0:
+        return b""
+    raw = ctypes.string_at(cpu.data_ptr(), cpu.numel() * cpu.element_size())
+    if sys.byteorder != "little":
+        values = array("f")
+        values.frombytes(raw)
+        values.byteswap()
+        raw = values.tobytes()
+    return raw
+
+
+def _state_digest_tensors(tensors: Iterable[Tensor]) -> str:
+    digest = hashlib.sha256()
+    for tensor in tensors:
+        digest.update(_fp32_le_bytes(tensor))
+    return digest.hexdigest()
+
+
+def _parameter_norm(parameters: Iterable[Tensor]) -> float:
+    return math.hypot(
+        *(
+            float(torch.linalg.vector_norm(parameter.detach().float()).item())
+            for parameter in parameters
+        )
+    )
+
+
+def _tensor_fp32_array(tensor: Tensor) -> array:
+    raw = _tensor_bytes(tensor.detach().to(torch.float32))
+    values = array("f")
+    values.frombytes(raw)
+    return values
+
+
+def _fp32_le_view(values: array) -> memoryview | bytes:
+    if sys.byteorder == "little":
+        return memoryview(values).cast("B")
+    copy = array("f", values)
+    copy.byteswap()
+    return copy.tobytes()
+
+
 def encode_fp32_le(values: Iterable[float]) -> bytes:
     encoded = array("f", values)
     if sys.byteorder == "big":
@@ -356,19 +422,8 @@ def encode_fp32_le(values: Iterable[float]) -> bytes:
     return encoded.tobytes()
 
 
-def decode_fp32_le(data: bytes) -> array:
-    if len(data) % 4:
-        raise ValueError("fp32 payload length must be a multiple of 4")
-    decoded = array("f")
-    decoded.frombytes(data)
-    if sys.byteorder == "big":
-        decoded.byteswap()
-    return decoded
-
-
 def state_digest(flat: Tensor) -> str:
-    values = flat.detach().float().cpu().reshape(-1).tolist()
-    return hashlib.sha256(encode_fp32_le(values)).hexdigest()
+    return _state_digest_tensors((flat,))
 
 
 # ---------------------------------------------------------------------------
@@ -549,18 +604,42 @@ class DDPBroadcast:
         self.rank = rank
         self.world_size = world_size
         self.device = next(model.parameters()).device
+        self._mean_tensor = torch.zeros(
+            (), dtype=torch.float32, device=self.device
+        )
         if world_size > 1:
+            groups: dict[tuple[torch.dtype, torch.device], list[Tensor]] = {}
+            for tensor in list(model.parameters()) + list(model.buffers()):
+                groups.setdefault((tensor.dtype, tensor.device), []).append(tensor)
             with torch.no_grad():
-                for tensor in list(model.parameters()) + list(model.buffers()):
-                    dist.broadcast(tensor.data, src=0)
+                for tensors in groups.values():
+                    if len(tensors) == 1:
+                        dist.broadcast(tensors[0].data, src=0)
+                        continue
+                    flat = torch.empty(
+                        sum(tensor.numel() for tensor in tensors),
+                        dtype=tensors[0].dtype,
+                        device=tensors[0].device,
+                    )
+                    offset = 0
+                    for tensor in tensors:
+                        end = offset + tensor.numel()
+                        flat[offset:end].copy_(tensor.detach().reshape(-1))
+                        offset = end
+                    dist.broadcast(flat, src=0)
+                    offset = 0
+                    for tensor in tensors:
+                        end = offset + tensor.numel()
+                        tensor.copy_(flat[offset:end].view_as(tensor))
+                        offset = end
 
     def mean(self, value: float) -> float:
         """Return the all-reduced scalar mean across ranks."""
         if self.world_size == 1:
             return float(value)
-        tensor = torch.tensor(float(value), dtype=torch.float32, device=self.device)
-        dist.all_reduce(tensor, op=dist.ReduceOp.SUM)
-        return float(tensor.item()) / self.world_size
+        self._mean_tensor.fill_(float(value))
+        dist.all_reduce(self._mean_tensor, op=dist.ReduceOp.SUM)
+        return float(self._mean_tensor.item()) / self.world_size
 
 
 # ---------------------------------------------------------------------------
@@ -639,12 +718,17 @@ class Zero1Optimizer:
         self.betas = (beta1, beta2)
         self.eps = eps_value
         self.weight_decay = weight_decay_value
-        self.params = params
-        self._param_ids = tuple(id(parameter) for parameter in params)
-        self._param_shapes = tuple(tuple(parameter.shape) for parameter in params)
-        self.compute_dtype = self.params[0].dtype
-        self.device = self.params[0].device
-        self.total_numel = sum(parameter.numel() for parameter in self.params)
+        self._params = tuple(params)
+        offsets = []
+        offset = 0
+        for parameter in self._params:
+            end = offset + parameter.numel()
+            offsets.append((offset, end))
+            offset = end
+        self._param_spans = tuple(offsets)
+        self.compute_dtype = self._params[0].dtype
+        self.device = self._params[0].device
+        self.total_numel = sum(parameter.numel() for parameter in self._params)
         self.spec = shard_spec(self.total_numel, world_size, rank)
         self.master = torch.zeros(
             self.spec.shard_numel, dtype=torch.float32, device=self.device
@@ -678,16 +762,16 @@ class Zero1Optimizer:
 
     def _validate_model(self) -> None:
         params = list(self.model.parameters())
-        if len(params) != len(self.params):
+        if len(params) != len(self._params):
             raise RuntimeError("model parameter count changed after optimizer construction")
         total = sum(parameter.numel() for parameter in params)
         if total != self.total_numel:
             raise RuntimeError("model parameter size changed after optimizer construction")
-        if tuple(id(parameter) for parameter in params) != self._param_ids:
-            raise RuntimeError("model parameter identity or order changed")
-        if tuple(tuple(parameter.shape) for parameter in params) != self._param_shapes:
-            raise RuntimeError("model parameter shapes changed after optimizer construction")
-        for parameter in params:
+        for parameter, expected in zip(params, self._params):
+            if parameter is not expected:
+                raise RuntimeError("model parameter identity or order changed")
+            if parameter.shape != expected.shape:
+                raise RuntimeError("model parameter shapes changed after optimizer construction")
             if parameter.dtype != self.compute_dtype:
                 raise RuntimeError("model parameter dtype changed after optimizer construction")
             if parameter.device != self.device:
@@ -696,16 +780,48 @@ class Zero1Optimizer:
                 raise RuntimeError("model parameter became frozen after optimizer construction")
 
     def assert_state_finite(self, rank: int, step: int) -> None:
-        for name in ("master", "exp_avg", "exp_avg_sq"):
-            tensor = getattr(self, name)
-            if not bool(torch.isfinite(tensor).all()):
-                raise FloatingPointError(
-                    f"non-finite optimizer state {name} at rank={rank} step={step}"
-                )
+        names = ("master", "exp_avg", "exp_avg_sq")
+        checks = [
+            torch.isfinite(getattr(self, name)).all() for name in names
+        ]
+        if not bool(torch.stack(checks).all().item()):
+            for name, check in zip(names, checks):
+                if not bool(check.item()):
+                    raise FloatingPointError(
+                        f"non-finite optimizer state {name} at rank={rank} step={step}"
+                    )
+
+    def _copy_flat_to_params(self, flat: Tensor) -> None:
+        with torch.no_grad():
+            for parameter, (start, end) in zip(
+                self._params, self._param_spans
+            ):
+                parameter.copy_(flat.narrow(0, start, end - start).view_as(parameter))
 
     def _reduce_scatter_gradients(self) -> Tensor:
-        grad_flat = flatten_grads(self.model)
-        grad_padded = pad_flat(grad_flat, self.spec)
+        grad_padded = torch.empty(
+            self.spec.padded_numel,
+            dtype=self.compute_dtype,
+            device=self.device,
+        )
+        if self.total_numel < self.spec.padded_numel:
+            grad_padded[self.total_numel :].zero_()
+        for parameter, (start, end) in zip(
+            self._params, self._param_spans
+        ):
+            grad = parameter.grad
+            if grad is None:
+                grad_padded[start:end].zero_()
+                continue
+            if grad.dtype != parameter.dtype:
+                raise ValueError(
+                    f"gradient dtype {grad.dtype} does not match {parameter.dtype}"
+                )
+            if grad.device != parameter.device:
+                raise ValueError(
+                    f"gradient device {grad.device} does not match {parameter.device}"
+                )
+            grad_padded[start:end].copy_(grad.detach().reshape(-1))
         if self.world_size > 1:
             grad_shard = torch.empty(
                 self.spec.shard_numel,
@@ -732,9 +848,7 @@ class Zero1Optimizer:
         bias_correction1 = 1.0 - beta1**self.step_count
         bias_correction2 = 1.0 - beta2**self.step_count
         if self.weight_decay:
-            grad_fp32 = grad_fp32.add(
-                self.master, alpha=self.weight_decay
-            )
+            grad_fp32.add_(self.master, alpha=self.weight_decay)
         self.exp_avg.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
         self.exp_avg_sq.mul_(beta2).addcmul_(
             grad_fp32, grad_fp32, value=1.0 - beta2
@@ -751,7 +865,10 @@ class Zero1Optimizer:
         )
 
     def _all_gather_parameters(self) -> None:
-        param_shard = self.master.to(self.compute_dtype)
+        if self.compute_dtype == torch.float32:
+            param_shard = self.master
+        else:
+            param_shard = self.master.to(self.compute_dtype)
         if self.world_size > 1:
             full = torch.empty(
                 self.spec.padded_numel,
@@ -763,9 +880,7 @@ class Zero1Optimizer:
             self.comm.allgather_bytes += full.numel() * full.element_size()
         else:
             full = param_shard
-        unflatten_into(
-            self.model, full.narrow(0, 0, self.total_numel)
-        )
+        self._copy_flat_to_params(full[: self.total_numel])
 
     def step(self) -> None:
         self._validate_model()
@@ -791,26 +906,24 @@ class Zero1Optimizer:
                 f"flat params have {flat_params.numel()} elements, "
                 f"expected {self.total_numel}"
             )
-        param_slice = (
+        param_fp16 = _tensor_bytes(
             flat_params.detach()[self.spec.start : self.spec.end]
             .cpu()
             .to(torch.float16)
-            .reshape(-1)
-            .tolist()
+            .contiguous()
         )
+        if sys.byteorder != "little":
+            halves = array("H")
+            halves.frombytes(param_fp16)
+            halves.byteswap()
+            param_fp16 = halves.tobytes()
         offset = self.spec.local_numel
         return RankState(
             rank=self.rank,
-            param_fp16=encode_fp16(param_slice),
-            master_fp32=array(
-                "f", self.master[:offset].detach().cpu().tolist()
-            ),
-            exp_avg_fp32=array(
-                "f", self.exp_avg[:offset].detach().cpu().tolist()
-            ),
-            exp_avg_sq_fp32=array(
-                "f", self.exp_avg_sq[:offset].detach().cpu().tolist()
-            ),
+            param_fp16=param_fp16,
+            master_fp32=_tensor_fp32_array(self.master[:offset]),
+            exp_avg_fp32=_tensor_fp32_array(self.exp_avg[:offset]),
+            exp_avg_sq_fp32=_tensor_fp32_array(self.exp_avg_sq[:offset]),
             adam_step=self.step_count,
         )
 
@@ -949,11 +1062,13 @@ class RankState:
         return len(self.master_fp32)
 
     def payload_bytes(self) -> bytes:
-        return (
-            self.param_fp16
-            + encode_fp32_le(self.master_fp32)
-            + encode_fp32_le(self.exp_avg_fp32)
-            + encode_fp32_le(self.exp_avg_sq_fp32)
+        return b"".join(
+            (
+                self.param_fp16,
+                encode_fp32_le(self.master_fp32),
+                encode_fp32_le(self.exp_avg_fp32),
+                encode_fp32_le(self.exp_avg_sq_fp32),
+            )
         )
 
 
@@ -1273,18 +1388,13 @@ def _shard_header(
     }
 
 
-def _serialize_shard(state: RankState, step: int, offset: int) -> bytes:
+def _shard_header_bytes(state: RankState, step: int, offset: int) -> bytes:
     header = json.dumps(
         _shard_header(state, step, offset), sort_keys=True
     ).encode("utf-8")
     if len(header) > MAX_SHARD_HEADER_BYTES:
         raise CheckpointError("shard header is too large")
-    return (
-        MAGIC
-        + struct.pack("<I", len(header))
-        + header
-        + state.payload_bytes()
-    )
+    return MAGIC + struct.pack("<I", len(header)) + header
 
 
 def _clear_shard_files(directory: Path) -> None:
@@ -1347,13 +1457,30 @@ def write_rank_shard(
         final_path.unlink()
     if temporary.exists():
         temporary.unlink()
-    blob = _serialize_shard(state, step, offset)
-    _write_temp_and_replace(temporary, final_path, blob)
+    prefix = _shard_header_bytes(state, step, offset)
+    chunks: tuple[bytes | memoryview, ...] = (
+        prefix,
+        state.param_fp16,
+        _fp32_le_view(state.master_fp32),
+        _fp32_le_view(state.exp_avg_fp32),
+        _fp32_le_view(state.exp_avg_sq_fp32),
+    )
+    expected_total = len(prefix) + PAYLOAD_BYTES_PER_ELEMENT * state.numel
+    if sum(len(chunk) for chunk in chunks) != expected_total:
+        raise CheckpointError("shard payload size does not match header")
+    digest = hashlib.sha256()
+    with open(temporary, "wb") as handle:
+        for chunk in chunks:
+            handle.write(chunk)
+            digest.update(chunk)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, final_path)
     _fsync_dir(step_dir)
     return ShardEntry(
         rank=state.rank,
         path=final_path.name,
-        sha256=hashlib.sha256(blob).hexdigest(),
+        sha256=digest.hexdigest(),
         param_shard_offset=offset,
         param_shard_numel=state.numel,
     )
@@ -1510,69 +1637,129 @@ def _header_int(header: dict[str, object], key: str, path: Path) -> int:
     return value
 
 
+def _read_exact(
+    handle: Any, count: int, digest: Any, path: Path
+) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining:
+        chunk = handle.read(remaining)
+        if not chunk:
+            raise ShardIntegrityError(f"{path.name}: shard is truncated")
+        digest.update(chunk)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
+
+
+def _read_fp32_le(
+    handle: Any, count: int, digest: Any, path: Path
+) -> array:
+    values = array("f")
+    remaining = count * 4
+    block = 1 << 20
+    while remaining:
+        chunk_size = min(remaining, block)
+        chunk = _read_exact(handle, chunk_size, digest, path)
+        values.frombytes(chunk)
+        remaining -= chunk_size
+    if sys.byteorder == "big":
+        values.byteswap()
+    return values
+
+
 def _read_shard(
     path: Path, entry: ShardEntry, manifest: ShardManifest
 ) -> RankState:
     try:
-        raw = path.read_bytes()
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256()
+            prefix = _read_exact(handle, 12, digest, path)
+            if prefix[:8] != MAGIC:
+                raise ShardIntegrityError(f"{path.name}: bad shard magic")
+            header_length = struct.unpack_from("<I", prefix, 8)[0]
+            if not 0 < header_length <= MAX_SHARD_HEADER_BYTES:
+                raise ShardIntegrityError(
+                    f"{path.name}: invalid header length"
+                )
+            raw_header = _read_exact(handle, header_length, digest, path)
+            try:
+                header = json.loads(raw_header.decode("utf-8"))
+            except (ValueError, RecursionError) as exc:
+                raise ShardIntegrityError(
+                    f"{path.name}: invalid shard header"
+                ) from exc
+            if not isinstance(header, dict):
+                raise ShardIntegrityError(
+                    f"{path.name}: shard header is not an object"
+                )
+            if _header_int(header, "format_version", path) != SHARD_FORMAT_VERSION:
+                raise ShardIntegrityError(
+                    f"{path.name}: unsupported shard format"
+                )
+            if _header_int(header, "rank", path) != entry.rank:
+                raise ShardIntegrityError(
+                    f"{path.name}: header rank does not match manifest rank {entry.rank}"
+                )
+            if _header_int(header, "step", path) != manifest.step:
+                raise ShardIntegrityError(
+                    f"{path.name}: header step does not match"
+                )
+            if (
+                _header_int(header, "param_shard_offset", path)
+                != entry.param_shard_offset
+            ):
+                raise ShardIntegrityError(
+                    f"{path.name}: header offset does not match"
+                )
+            if (
+                _header_int(header, "param_shard_numel", path)
+                != entry.param_shard_numel
+            ):
+                raise ShardIntegrityError(
+                    f"{path.name}: header numel does not match"
+                )
+            if _header_int(header, "adam_step", path) != manifest.adam_step:
+                raise ShardIntegrityError(
+                    f"{path.name}: header Adam step does not match"
+                )
+
+            numel = entry.param_shard_numel
+            expected_size = 12 + header_length + PAYLOAD_BYTES_PER_ELEMENT * numel
+            actual_size = os.fstat(handle.fileno()).st_size
+            if actual_size != expected_size:
+                raise ShardIntegrityError(
+                    f"{path.name}: shard size {actual_size} != expected "
+                    f"{expected_size} (truncated or trailing bytes)"
+                )
+            param = _read_exact(handle, 2 * numel, digest, path)
+            master = _read_fp32_le(handle, numel, digest, path)
+            exp_avg = _read_fp32_le(handle, numel, digest, path)
+            exp_avg_sq = _read_fp32_le(handle, numel, digest, path)
+            extra = handle.read(1)
+            if extra:
+                digest.update(extra)
+                raise ShardIntegrityError(
+                    f"{path.name}: trailing bytes in shard"
+                )
+            actual_digest = digest.hexdigest()
+            if actual_digest != entry.sha256:
+                raise ShardIntegrityError(
+                    f"{path.name}: sha256 mismatch "
+                    f"(expected {entry.sha256}, got {actual_digest})"
+                )
+            return RankState(
+                rank=entry.rank,
+                param_fp16=param,
+                master_fp32=master,
+                exp_avg_fp32=exp_avg,
+                exp_avg_sq_fp32=exp_avg_sq,
+                adam_step=manifest.adam_step,
+            )
+    except ShardIntegrityError:
+        raise
     except OSError as exc:
         raise ShardIntegrityError(f"cannot read {path.name}: {exc}") from exc
-    digest = hashlib.sha256(raw).hexdigest()
-    if digest != entry.sha256:
-        raise ShardIntegrityError(
-            f"{path.name}: sha256 mismatch (expected {entry.sha256}, got {digest})"
-        )
-    if len(raw) < 12:
-        raise ShardIntegrityError(f"{path.name}: shard is truncated")
-    if raw[:8] != MAGIC:
-        raise ShardIntegrityError(f"{path.name}: bad shard magic")
-    header_length = struct.unpack_from("<I", raw, 8)[0]
-    if not 0 < header_length <= MAX_SHARD_HEADER_BYTES:
-        raise ShardIntegrityError(f"{path.name}: invalid header length")
-    if len(raw) < 12 + header_length:
-        raise ShardIntegrityError(f"{path.name}: shard header is truncated")
-    try:
-        header = json.loads(raw[12 : 12 + header_length].decode("utf-8"))
-    except (ValueError, RecursionError) as exc:
-        raise ShardIntegrityError(f"{path.name}: invalid shard header") from exc
-    if not isinstance(header, dict):
-        raise ShardIntegrityError(f"{path.name}: shard header is not an object")
-    if _header_int(header, "format_version", path) != SHARD_FORMAT_VERSION:
-        raise ShardIntegrityError(f"{path.name}: unsupported shard format")
-    if _header_int(header, "rank", path) != entry.rank:
-        raise ShardIntegrityError(
-            f"{path.name}: header rank does not match manifest rank {entry.rank}"
-        )
-    if _header_int(header, "step", path) != manifest.step:
-        raise ShardIntegrityError(f"{path.name}: header step does not match")
-    if _header_int(header, "param_shard_offset", path) != entry.param_shard_offset:
-        raise ShardIntegrityError(f"{path.name}: header offset does not match")
-    if _header_int(header, "param_shard_numel", path) != entry.param_shard_numel:
-        raise ShardIntegrityError(f"{path.name}: header numel does not match")
-    if _header_int(header, "adam_step", path) != manifest.adam_step:
-        raise ShardIntegrityError(f"{path.name}: header Adam step does not match")
-
-    payload = raw[12 + header_length :]
-    expected_size = PAYLOAD_BYTES_PER_ELEMENT * entry.param_shard_numel
-    if len(payload) != expected_size:
-        raise ShardIntegrityError(
-            f"{path.name}: payload has {len(payload)} bytes, "
-            f"expected {expected_size}"
-        )
-    numel = entry.param_shard_numel
-    param = payload[: 2 * numel]
-    master_start = 2 * numel
-    master = payload[master_start : master_start + 4 * numel]
-    avg = payload[master_start + 4 * numel : master_start + 8 * numel]
-    avg_sq = payload[master_start + 8 * numel :]
-    return RankState(
-        rank=entry.rank,
-        param_fp16=param,
-        master_fp32=decode_fp32_le(master),
-        exp_avg_fp32=decode_fp32_le(avg),
-        exp_avg_sq_fp32=decode_fp32_le(avg_sq),
-        adam_step=manifest.adam_step,
-    )
 
 
 def load_checkpoint(
@@ -1638,7 +1825,12 @@ def verify_resume(
         raise ResumeMismatchError(
             f"rank {expected.rank}: Adam step {actual.adam_step} != {expected.adam_step}"
         )
-    if actual.payload_bytes() != expected.payload_bytes():
+    if (
+        actual.param_fp16 != expected.param_fp16
+        or actual.master_fp32 != expected.master_fp32
+        or actual.exp_avg_fp32 != expected.exp_avg_fp32
+        or actual.exp_avg_sq_fp32 != expected.exp_avg_sq_fp32
+    ):
         raise ResumeMismatchError(
             f"rank {expected.rank}: checkpoint payload differs from snapshot"
         )
@@ -1661,21 +1853,30 @@ def assert_finite(
     step: int,
     optimizer: Zero1Optimizer | None = None,
 ) -> None:
-    if not bool(torch.isfinite(loss.detach()).all()):
+    if not bool(torch.isfinite(loss.detach()).all().item()):
         raise FloatingPointError(
             f"non-finite loss at rank={rank} step={step}"
         )
+    checks: list[tuple[str, Tensor]] = []
     for name, parameter in model.named_parameters():
-        if not bool(torch.isfinite(parameter).all()):
-            raise FloatingPointError(
-                f"non-finite parameter {name} at rank={rank} step={step}"
+        checks.append(
+            (f"parameter {name}", torch.isfinite(parameter).all())
+        )
+        if parameter.grad is not None:
+            checks.append(
+                (
+                    f"gradient for {name}",
+                    torch.isfinite(parameter.grad).all(),
+                )
             )
-        if parameter.grad is not None and not bool(
-            torch.isfinite(parameter.grad).all()
-        ):
-            raise FloatingPointError(
-                f"non-finite gradient for {name} at rank={rank} step={step}"
-            )
+    if checks and not bool(
+        torch.stack([check for _, check in checks]).all().item()
+    ):
+        for label, check in checks:
+            if not bool(check.item()):
+                raise FloatingPointError(
+                    f"non-finite {label} at rank={rank} step={step}"
+                )
     if optimizer is not None:
         optimizer.assert_state_finite(rank, step)
 
@@ -1712,23 +1913,24 @@ def _replicas_equal(
 ) -> bool:
     if world_size == 1:
         return True
-    norm_tensor = torch.tensor([param_norm], dtype=torch.float64, device=device)
-    digest_tensor = torch.tensor(
-        list(bytes.fromhex(param_hash)),
-        dtype=torch.uint8,
-        device=device,
+    packed = struct.pack("<d", param_norm) + bytes.fromhex(param_hash)
+    local = torch.frombuffer(bytearray(packed), dtype=torch.uint8)
+    if device.type != "cpu":
+        local = local.to(device)
+    gathered = torch.empty(
+        world_size * len(packed), dtype=torch.uint8, device=device
     )
-    gathered_norms = [torch.empty_like(norm_tensor) for _ in range(world_size)]
-    gathered_digests = [
-        torch.empty_like(digest_tensor) for _ in range(world_size)
-    ]
-    dist.all_gather(gathered_norms, norm_tensor)
-    dist.all_gather(gathered_digests, digest_tensor)
-    return all(
-        torch.equal(item, digest_tensor)
-        and abs(float(gathered_norms[index].item()) - param_norm) <= 1e-12
-        for index, item in enumerate(gathered_digests)
-    )
+    dist.all_gather_into_tensor(gathered, local)
+    raw = _tensor_bytes(gathered)
+    width = len(packed)
+    expected_digest = packed[8:]
+    for index in range(world_size):
+        row = raw[index * width : (index + 1) * width]
+        if row[8:] != expected_digest:
+            return False
+        if abs(struct.unpack("<d", row[:8])[0] - param_norm) > 1e-12:
+            return False
+    return True
 
 
 def _gather_fixed_bytes(
@@ -1736,12 +1938,17 @@ def _gather_fixed_bytes(
 ) -> list[bytes]:
     buffer = torch.zeros(width, dtype=torch.uint8, device=device)
     if payload:
-        buffer[: len(payload)] = torch.tensor(
-            list(payload), dtype=torch.uint8, device=device
-        )
-    gathered = [torch.empty_like(buffer) for _ in range(world_size)]
-    dist.all_gather(gathered, buffer)
-    return [bytes(item.tolist()).rstrip(b"\x00") for item in gathered]
+        local = torch.frombuffer(bytearray(payload), dtype=torch.uint8)
+        buffer[: len(payload)].copy_(local.to(device))
+    gathered = torch.empty(
+        world_size * width, dtype=torch.uint8, device=device
+    )
+    dist.all_gather_into_tensor(gathered, buffer)
+    raw = _tensor_bytes(gathered)
+    return [
+        raw[index * width : (index + 1) * width].rstrip(b"\x00")
+        for index in range(world_size)
+    ]
 
 
 def _snapshot_and_commit_checkpoint(
@@ -1853,9 +2060,9 @@ def _train_worker(
     )
     try:
         model = make_model(config.seed + rank).to(device)
-        pre_init_hash = state_digest(flatten_params(model))
+        pre_init_hash = _state_digest_tensors(model.parameters())
         ddp = DDPBroadcast(model, rank, config.world_size)
-        post_init_hash = state_digest(flatten_params(model))
+        post_init_hash = _state_digest_tensors(model.parameters())
 
         count = parameter_count(model)
         if count != PARAM_COUNT:
@@ -1884,24 +2091,22 @@ def _train_worker(
         memory: MemoryProfile | None = None
         snapshot: RankState | None = None
         train_started = time.perf_counter()
+        loss = _batch_loss(model, inputs, targets)
 
         for step in range(1, config.steps + 1):
             optimizer.zero_grad()
-            loss = _batch_loss(model, inputs, targets)
             loss.backward()
             assert_finite(loss, model, rank, step, optimizer)
             if step == 1:
                 memory = measure_memory(model, optimizer)
             optimizer.step()
 
-            with torch.no_grad():
-                local_loss = _batch_loss(model, inputs, targets)
-            assert_finite(local_loss, model, rank, step, optimizer)
-            global_loss = ddp.mean(float(local_loss.detach()))
+            loss = _batch_loss(model, inputs, targets)
+            assert_finite(loss, model, rank, step, optimizer)
+            global_loss = ddp.mean(float(loss.detach()))
 
-            flat = flatten_params(model)
-            param_norm = float(torch.linalg.vector_norm(flat.float()).item())
-            param_hash = state_digest(flat)
+            param_norm = _parameter_norm(model.parameters())
+            param_hash = _state_digest_tensors(model.parameters())
             replica_equal = _replicas_equal(
                 param_norm, param_hash, device, config.world_size
             )
@@ -1912,7 +2117,12 @@ def _train_worker(
 
             if step == config.checkpoint_step:
                 snapshot = _snapshot_and_commit_checkpoint(
-                    rank, config, optimizer, flat, checkpoint_dir, device
+                    rank,
+                    config,
+                    optimizer,
+                    flatten_params(model),
+                    checkpoint_dir,
+                    device,
                 )
 
             record: StepRecordPayload = {

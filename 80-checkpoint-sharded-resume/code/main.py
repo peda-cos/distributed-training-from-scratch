@@ -117,24 +117,12 @@ def decode_fp16(data: bytes | bytearray | memoryview) -> array:
     return values
 
 
-def _encode_fp32(values: array) -> bytes:
-    if not isinstance(values, array) or values.typecode != "f":
-        raise ValueError("fp32 state must be an array('f')")
+def _fp32_le_view(values: array) -> memoryview | bytes:
     if sys.byteorder == "little":
-        return values.tobytes()
+        return memoryview(values).cast("B")
     copy = array("f", values)
     copy.byteswap()
     return copy.tobytes()
-
-
-def _decode_fp32(data: bytes) -> array:
-    if len(data) % FP32_BYTES:
-        raise ValueError("fp32 payload length must be a multiple of 4")
-    values = array("f")
-    values.frombytes(data)
-    if sys.byteorder != "little":
-        values.byteswap()
-    return values
 
 
 @dataclass(frozen=True)
@@ -400,7 +388,9 @@ def _shard_header(
     }
 
 
-def _serialize_shard(rank: int, offset: int, state: RankState, step: int) -> bytes:
+def _write_shard_tmp(
+    step_dir: Path, rank: int, offset: int, state: RankState, step: int
+) -> ShardEntry:
     header = json.dumps(
         _shard_header(rank, offset, state, step),
         sort_keys=True,
@@ -408,34 +398,31 @@ def _serialize_shard(rank: int, offset: int, state: RankState, step: int) -> byt
     ).encode("utf-8")
     if len(header) > MAX_SHARD_HEADER_BYTES:
         raise CheckpointError(f"rank {rank} shard header is too large")
-
-    payload = (
-        state.param_fp16
-        + _encode_fp32(state.master_fp32)
-        + _encode_fp32(state.exp_avg_fp32)
-        + _encode_fp32(state.exp_avg_sq_fp32)
+    prefix = MAGIC + struct.pack("<I", len(header)) + header
+    chunks: tuple[bytes | memoryview, ...] = (
+        prefix,
+        state.param_fp16,
+        _fp32_le_view(state.master_fp32),
+        _fp32_le_view(state.exp_avg_fp32),
+        _fp32_le_view(state.exp_avg_sq_fp32),
     )
     expected_payload = PAYLOAD_BYTES_PER_ELEMENT * state.numel
-    if len(payload) != expected_payload:
+    if sum(len(chunk) for chunk in chunks) != len(prefix) + expected_payload:
         raise CheckpointError(
-            f"rank {rank} payload is {len(payload)} bytes, expected {expected_payload}"
+            f"rank {rank} payload size does not match header"
         )
-    return MAGIC + struct.pack("<I", len(header)) + header + payload
-
-
-def _write_shard_tmp(
-    step_dir: Path, rank: int, offset: int, state: RankState, step: int
-) -> ShardEntry:
-    blob = _serialize_shard(rank, offset, state, step)
     tmp_path = step_dir / _shard_tmp_filename(rank)
+    digest = hashlib.sha256()
     with open(tmp_path, "wb") as handle:
-        handle.write(blob)
+        for chunk in chunks:
+            handle.write(chunk)
+            digest.update(chunk)
         handle.flush()
         os.fsync(handle.fileno())
     return ShardEntry(
         rank=rank,
         path=_shard_filename(rank),
-        sha256=hashlib.sha256(blob).hexdigest(),
+        sha256=digest.hexdigest(),
         param_shard_offset=offset,
         param_shard_numel=state.numel,
     )
@@ -578,105 +565,130 @@ def _header_int(
     return value
 
 
-def _parse_shard_header(
-    raw: bytes,
-    path: Path,
-    entry: ShardEntry,
-    manifest: ShardManifest,
-) -> tuple[int, int]:
-    if len(raw) < 12:
-        raise ShardIntegrityError(f"{path.name}: file is truncated")
-    actual_digest = hashlib.sha256(raw).hexdigest()
-    if actual_digest != entry.sha256:
-        raise ShardIntegrityError(
-            f"{path.name}: sha256 mismatch "
-            f"(expected {entry.sha256}, got {actual_digest})"
-        )
-    if raw[: len(MAGIC)] != MAGIC:
-        raise ShardIntegrityError(f"{path.name}: invalid shard magic")
-    header_length = struct.unpack_from("<I", raw, len(MAGIC))[0]
-    if header_length > MAX_SHARD_HEADER_BYTES:
-        raise ShardIntegrityError(
-            f"{path.name}: shard header exceeds {MAX_SHARD_HEADER_BYTES} bytes"
-        )
-    header_end = len(MAGIC) + 4 + header_length
-    if header_end > len(raw):
-        raise ShardIntegrityError(f"{path.name}: shard header is truncated")
-    try:
-        header = json.loads(raw[len(MAGIC) + 4 : header_end])
-    except (ValueError, RecursionError) as exc:
-        raise ShardIntegrityError(f"{path.name}: invalid shard header JSON") from exc
-    if not isinstance(header, dict):
-        raise ShardIntegrityError(f"{path.name}: shard header must be an object")
-    if header.get("format") != "checkpoint-shard":
-        raise ShardIntegrityError(f"{path.name}: unknown shard format")
-    if _header_int(header, "format_version", path) != SHARD_FORMAT_VERSION:
-        raise ShardIntegrityError(f"{path.name}: unsupported shard format version")
-    if _header_int(header, "rank", path) != entry.rank:
-        raise ShardIntegrityError(
-            f"{path.name}: header rank does not match manifest rank {entry.rank}"
-        )
-    if _header_int(header, "step", path) != manifest.step:
-        raise ShardIntegrityError(
-            f"{path.name}: header step does not match manifest step {manifest.step}"
-        )
-    if _header_int(header, "param_shard_offset", path) != entry.param_shard_offset:
-        raise ShardIntegrityError(
-            f"{path.name}: header offset does not match manifest offset "
-            f"{entry.param_shard_offset}"
-        )
-    if _header_int(header, "param_shard_numel", path, minimum=1) != (
-        entry.param_shard_numel
-    ):
-        raise ShardIntegrityError(
-            f"{path.name}: header numel does not match manifest numel "
-            f"{entry.param_shard_numel}"
-        )
-    adam_step = _header_int(header, "adam_step", path)
-    return header_end, adam_step
+def _read_exact(
+    handle: Any, count: int, digest: Any, path: Path
+) -> bytes:
+    chunks: list[bytes] = []
+    remaining = count
+    while remaining:
+        chunk = handle.read(remaining)
+        if not chunk:
+            raise ShardIntegrityError(f"{path.name}: file is truncated")
+        digest.update(chunk)
+        chunks.append(chunk)
+        remaining -= len(chunk)
+    return b"".join(chunks)
 
 
-def _decode_shard_payload(
-    raw: bytes,
-    header_end: int,
-    numel: int,
-    adam_step: int,
-    path: Path,
-) -> RankState:
-    expected_size = header_end + PAYLOAD_BYTES_PER_ELEMENT * numel
-    if len(raw) != expected_size:
-        raise ShardIntegrityError(
-            f"{path.name}: size {len(raw)} != expected {expected_size} "
-            "(truncated or trailing bytes)"
-        )
-    payload = raw[header_end:]
-    fp16_end = FP16_BYTES * numel
-    master_end = fp16_end + FP32_BYTES * numel
-    exp_avg_end = master_end + FP32_BYTES * numel
-    exp_avg_sq_end = exp_avg_end + FP32_BYTES * numel
-    try:
-        return RankState(
-            param_fp16=payload[:fp16_end],
-            master_fp32=_decode_fp32(payload[fp16_end:master_end]),
-            exp_avg_fp32=_decode_fp32(payload[master_end:exp_avg_end]),
-            exp_avg_sq_fp32=_decode_fp32(payload[exp_avg_end:exp_avg_sq_end]),
-            adam_step=adam_step,
-        )
-    except ValueError as exc:
-        raise ShardIntegrityError(
-            f"{path.name}: invalid shard payload: {exc}"
-        ) from exc
+def _read_fp32_le(
+    handle: Any, count: int, digest: Any, path: Path
+) -> array:
+    values = array("f")
+    remaining = count * FP32_BYTES
+    block = 1 << 20
+    while remaining:
+        chunk_size = min(remaining, block)
+        chunk = _read_exact(handle, chunk_size, digest, path)
+        values.frombytes(chunk)
+        remaining -= chunk_size
+    if sys.byteorder != "little":
+        values.byteswap()
+    return values
 
 
 def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankState:
     try:
-        raw = path.read_bytes()
+        with open(path, "rb") as handle:
+            digest = hashlib.sha256()
+            prefix = _read_exact(handle, len(MAGIC) + 4, digest, path)
+            if prefix[: len(MAGIC)] != MAGIC:
+                raise ShardIntegrityError(f"{path.name}: invalid shard magic")
+            header_length = struct.unpack_from("<I", prefix, len(MAGIC))[0]
+            if header_length > MAX_SHARD_HEADER_BYTES:
+                raise ShardIntegrityError(
+                    f"{path.name}: shard header exceeds {MAX_SHARD_HEADER_BYTES} bytes"
+                )
+            header_end = len(MAGIC) + 4 + header_length
+            raw_header = _read_exact(handle, header_length, digest, path)
+            try:
+                header = json.loads(raw_header)
+            except (ValueError, RecursionError) as exc:
+                raise ShardIntegrityError(
+                    f"{path.name}: invalid shard header JSON"
+                ) from exc
+            if not isinstance(header, dict):
+                raise ShardIntegrityError(
+                    f"{path.name}: shard header must be an object"
+                )
+            if header.get("format") != "checkpoint-shard":
+                raise ShardIntegrityError(f"{path.name}: unknown shard format")
+            if _header_int(header, "format_version", path) != SHARD_FORMAT_VERSION:
+                raise ShardIntegrityError(
+                    f"{path.name}: unsupported shard format version"
+                )
+            if _header_int(header, "rank", path) != entry.rank:
+                raise ShardIntegrityError(
+                    f"{path.name}: header rank does not match manifest rank {entry.rank}"
+                )
+            if _header_int(header, "step", path) != manifest.step:
+                raise ShardIntegrityError(
+                    f"{path.name}: header step does not match manifest step {manifest.step}"
+                )
+            if (
+                _header_int(header, "param_shard_offset", path)
+                != entry.param_shard_offset
+            ):
+                raise ShardIntegrityError(
+                    f"{path.name}: header offset does not match manifest offset "
+                    f"{entry.param_shard_offset}"
+                )
+            if (
+                _header_int(header, "param_shard_numel", path, minimum=1)
+                != entry.param_shard_numel
+            ):
+                raise ShardIntegrityError(
+                    f"{path.name}: header numel does not match manifest numel "
+                    f"{entry.param_shard_numel}"
+                )
+            adam_step = _header_int(header, "adam_step", path)
+
+            numel = entry.param_shard_numel
+            expected_size = header_end + PAYLOAD_BYTES_PER_ELEMENT * numel
+            actual_size = os.fstat(handle.fileno()).st_size
+            if actual_size != expected_size:
+                raise ShardIntegrityError(
+                    f"{path.name}: size {actual_size} != expected {expected_size} "
+                    "(truncated or trailing bytes)"
+                )
+            param_fp16 = _read_exact(
+                handle, FP16_BYTES * numel, digest, path
+            )
+            master = _read_fp32_le(handle, numel, digest, path)
+            exp_avg = _read_fp32_le(handle, numel, digest, path)
+            exp_avg_sq = _read_fp32_le(handle, numel, digest, path)
+            extra = handle.read(1)
+            if extra:
+                digest.update(extra)
+                raise ShardIntegrityError(
+                    f"{path.name}: trailing bytes in shard"
+                )
+            actual_digest = digest.hexdigest()
+            if actual_digest != entry.sha256:
+                raise ShardIntegrityError(
+                    f"{path.name}: sha256 mismatch "
+                    f"(expected {entry.sha256}, got {actual_digest})"
+                )
+            return RankState(
+                param_fp16=param_fp16,
+                master_fp32=master,
+                exp_avg_fp32=exp_avg,
+                exp_avg_sq_fp32=exp_avg_sq,
+                adam_step=adam_step,
+            )
+    except ShardIntegrityError:
+        raise
     except OSError as exc:
         raise ShardIntegrityError(f"cannot read shard {path.name}: {exc}") from exc
-    header_end, adam_step = _parse_shard_header(raw, path, entry, manifest)
-    return _decode_shard_payload(
-        raw, header_end, entry.param_shard_numel, adam_step, path
-    )
 
 
 @dataclass(frozen=True)

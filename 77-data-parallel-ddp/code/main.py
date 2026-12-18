@@ -16,6 +16,7 @@ loop over the same global batches.
 from __future__ import annotations
 
 import argparse
+import ctypes
 import hashlib
 import json
 import math
@@ -146,7 +147,9 @@ def rank_slice(micro_indices: Tensor, rank: int, world_size: int) -> Tensor:
 
 def _tensor_bytes(tensor: Tensor) -> bytes:
     flat = tensor.detach().to("cpu").contiguous().reshape(-1)
-    return bytes(flat.view(torch.uint8).tolist())
+    if flat.numel() == 0:
+        return b""
+    return ctypes.string_at(flat.data_ptr(), flat.numel() * flat.element_size())
 
 
 def state_hash(module: nn.Module) -> str:
@@ -163,19 +166,27 @@ def state_hash(module: nn.Module) -> str:
 
 def parameter_sum(module: nn.Module) -> float:
     return math.fsum(
-        float(parameter.detach().double().sum().item())
+        float(parameter.detach().sum(dtype=torch.float64).item())
         for parameter in module.parameters()
     )
 
 
 def flatten_params(module: nn.Module) -> Tensor:
-    tensors = [
-        parameter.detach().to("cpu").reshape(-1)
-        for parameter in module.parameters()
-    ]
-    if not tensors:
+    parameters = list(module.parameters())
+    if not parameters:
         return torch.empty(0)
-    return torch.cat(tensors)
+    total = sum(parameter.numel() for parameter in parameters)
+    flat = torch.empty(
+        total, dtype=parameters[0].dtype, device="cpu"
+    )
+    offset = 0
+    with torch.no_grad():
+        for parameter in parameters:
+            chunk = parameter.detach().to("cpu").reshape(-1)
+            end = offset + chunk.numel()
+            flat[offset:end].copy_(chunk)
+            offset = end
+    return flat
 
 
 def _missing_grad_params(module: nn.Module) -> list[str]:
@@ -484,13 +495,37 @@ class DistributedDataParallel(nn.Module):
     def _broadcast_initial_state(self) -> None:
         self.pre_broadcast_hash = state_hash(self.module)
         if self.world_size > 1:
+            groups: dict[tuple[torch.dtype, torch.device], list[Tensor]] = {}
             for tensor in list(self.module.parameters()) + list(
                 self.module.buffers()
             ):
-                dist.broadcast(tensor.data, src=0)
-                self.stats.broadcast_bytes += (
-                    tensor.numel() * tensor.element_size()
-                )
+                groups.setdefault((tensor.dtype, tensor.device), []).append(tensor)
+            with torch.no_grad():
+                for tensors in groups.values():
+                    if len(tensors) == 1:
+                        tensor = tensors[0]
+                        dist.broadcast(tensor.data, src=0)
+                        self.stats.broadcast_bytes += (
+                            tensor.numel() * tensor.element_size()
+                        )
+                        continue
+                    flat = torch.empty(
+                        sum(tensor.numel() for tensor in tensors),
+                        dtype=tensors[0].dtype,
+                        device=tensors[0].device,
+                    )
+                    offset = 0
+                    for tensor in tensors:
+                        end = offset + tensor.numel()
+                        flat[offset:end].copy_(tensor.detach().reshape(-1))
+                        offset = end
+                    dist.broadcast(flat, src=0)
+                    self.stats.broadcast_bytes += flat.numel() * flat.element_size()
+                    offset = 0
+                    for tensor in tensors:
+                        end = offset + tensor.numel()
+                        tensor.copy_(flat[offset:end].view_as(tensor))
+                        offset = end
         self.post_broadcast_hash = state_hash(self.module)
 
     # -- forward and no_sync ----------------------------------------------
@@ -615,22 +650,33 @@ class DistributedDataParallel(nn.Module):
             raise RuntimeError("sync_grads() cannot be called inside no_sync()")
 
         started = time.perf_counter()
-        missing = _missing_grad_params(self.module)
-        if missing and not self.find_unused_parameters:
-            self._wait_launched_handles()
-            self._reset_buckets()
-            preview = ", ".join(missing[:5])
-            raise RuntimeError(
-                f"{len(missing)} trainable parameters received no gradient "
-                f"({preview}). Set find_unused_parameters=True for a branchy "
-                "forward or run the full model graph."
-            )
-
         if self.sync_mode == "naive":
+            if not self.find_unused_parameters:
+                missing = _missing_grad_params(self.module)
+                if missing:
+                    self._wait_launched_handles()
+                    self._reset_buckets()
+                    preview = ", ".join(missing[:5])
+                    raise RuntimeError(
+                        f"{len(missing)} trainable parameters received no gradient "
+                        f"({preview}). Set find_unused_parameters=True for a branchy "
+                        "forward or run the full model graph."
+                    )
             self._sync_naive()
         elif self.find_unused_parameters:
             self._sync_find_unused()
         else:
+            if self._next_bucket != len(self.buckets):
+                missing = _missing_grad_params(self.module)
+                if missing:
+                    self._wait_launched_handles()
+                    self._reset_buckets()
+                    preview = ", ".join(missing[:5])
+                    raise RuntimeError(
+                        f"{len(missing)} trainable parameters received no gradient "
+                        f"({preview}). Set find_unused_parameters=True for a branchy "
+                        "forward or run the full model graph."
+                    )
             self._sync_buckets()
 
         self.stats.sync_seconds += time.perf_counter() - started
@@ -655,8 +701,9 @@ class DistributedDataParallel(nn.Module):
             self._all_reduce(
                 local_used, op=dist.ReduceOp.MAX, async_op=False
             )
+        used_flags = [bool(value) for value in local_used.tolist()]
         for index, parameter in enumerate(parameters):
-            if not bool(local_used[index].item()):
+            if not used_flags[index]:
                 continue
             if parameter.grad is None:
                 reduced = torch.zeros_like(parameter)
@@ -705,12 +752,22 @@ class DistributedDataParallel(nn.Module):
         self._reset_buckets()
 
     def _sync_find_unused(self) -> None:
+        if not self.buckets:
+            self._reset_buckets()
+            return
+        all_params = [
+            parameter for bucket in self.buckets for parameter in bucket.params
+        ]
+        local_used = _grad_presence_mask(
+            all_params, self.buckets[0].flat.device
+        )
+        if self.world_size > 1:
+            self._all_reduce(
+                local_used, op=dist.ReduceOp.MAX, async_op=False
+            )
+        used_flags = [bool(value) for value in local_used.tolist()]
+        offset = 0
         for bucket in self.buckets:
-            local_used = _grad_presence_mask(bucket.params, bucket.flat.device)
-            if self.world_size > 1:
-                self._all_reduce(
-                    local_used, op=dist.ReduceOp.MAX, async_op=False
-                )
             bucket.flat.zero_()
             for parameter, (start, end) in zip(bucket.params, bucket.slots):
                 if parameter.grad is not None:
@@ -726,13 +783,14 @@ class DistributedDataParallel(nn.Module):
                 parameter,
                 (start, end),
             ) in enumerate(zip(bucket.params, bucket.slots)):
-                if not bool(local_used[index].item()):
+                if not used_flags[offset + index]:
                     continue
                 if parameter.grad is None:
                     parameter.grad = torch.empty_like(parameter)
                 parameter.grad.copy_(
                     bucket.flat[start:end].view_as(parameter.grad)
                 )
+            offset += len(bucket.params)
         self._reset_buckets()
 
 
@@ -917,12 +975,13 @@ def _train_rank(
             losses.append(loss.detach())
 
         ddp.sync_grads()
-        none_grad_names = ddp.missing_grad_names()
         optimizer.step()
 
         records.append(_step_record(step, losses, ddp.module))
         history.append(flatten_params(ddp.module).clone())
 
+    if config.steps > 0:
+        none_grad_names = ddp.missing_grad_names()
     train_seconds = time.perf_counter() - train_started
     return records, history, none_grad_names, train_seconds
 

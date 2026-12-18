@@ -292,7 +292,17 @@ def flatten_params(module: nn.Module) -> Tensor:
     """Pack every parameter into one contiguous 1-D detached copy."""
 
     params = _parameter_list(module)
-    return torch.cat([parameter.detach().reshape(-1) for parameter in params])
+    total = sum(parameter.numel() for parameter in params)
+    flat = torch.empty(
+        total, dtype=params[0].dtype, device=params[0].device
+    )
+    offset = 0
+    with torch.no_grad():
+        for parameter in params:
+            end = offset + parameter.numel()
+            flat[offset:end].copy_(parameter.detach().reshape(-1))
+            offset = end
+    return flat
 
 
 def unflatten_into(module: nn.Module, flat: Tensor) -> None:
@@ -326,22 +336,27 @@ def flatten_grads(module: nn.Module) -> Tensor:
     """Pack gradients into one 1-D copy; unused parameters contribute zeros."""
 
     params = _parameter_list(module)
-    pieces: list[Tensor] = []
-    for parameter in params:
-        grad = parameter.grad
-        if grad is None:
-            pieces.append(torch.zeros_like(parameter).detach().reshape(-1))
-            continue
-        if grad.dtype != parameter.dtype:
-            raise ValueError(
-                f"gradient dtype {grad.dtype} does not match parameter dtype {parameter.dtype}"
-            )
-        if grad.device != parameter.device:
-            raise ValueError(
-                f"gradient device {grad.device} does not match parameter device {parameter.device}"
-            )
-        pieces.append(grad.detach().reshape(-1))
-    return torch.cat(pieces)
+    total = sum(parameter.numel() for parameter in params)
+    flat = torch.zeros(
+        total, dtype=params[0].dtype, device=params[0].device
+    )
+    offset = 0
+    with torch.no_grad():
+        for parameter in params:
+            grad = parameter.grad
+            end = offset + parameter.numel()
+            if grad is not None:
+                if grad.dtype != parameter.dtype:
+                    raise ValueError(
+                        f"gradient dtype {grad.dtype} does not match parameter dtype {parameter.dtype}"
+                    )
+                if grad.device != parameter.device:
+                    raise ValueError(
+                        f"gradient device {grad.device} does not match parameter device {parameter.device}"
+                    )
+                flat[offset:end].copy_(grad.detach().reshape(-1))
+            offset = end
+    return flat
 
 
 def ceil_div(numerator: int, denominator: int) -> int:
@@ -648,9 +663,14 @@ class ZeroOptimizer:
         self.device = flat.device
         self.total_numel = flat.numel()
         self.spec = shard_spec(self.total_numel, world_size, rank)
-        self._param_count = len(params)
-        self._param_ids = tuple(id(parameter) for parameter in params)
-        self._param_shapes = tuple(tuple(parameter.shape) for parameter in params)
+        self._params = tuple(params)
+        offsets = []
+        offset = 0
+        for parameter in self._params:
+            end = offset + parameter.numel()
+            offsets.append((offset, end))
+            offset = end
+        self._param_spans = tuple(offsets)
 
         if dist.is_available() and dist.is_initialized():
             if dist.get_world_size() != world_size:
@@ -676,16 +696,16 @@ class ZeroOptimizer:
 
     def _validate_model(self) -> None:
         params = list(self.model.parameters())
-        if len(params) != self._param_count:
+        if len(params) != len(self._params):
             raise RuntimeError("model parameter count changed after optimizer construction")
         total = sum(parameter.numel() for parameter in params)
         if total != self.total_numel:
             raise RuntimeError("model parameter size changed after optimizer construction")
-        if tuple(id(parameter) for parameter in params) != self._param_ids:
-            raise RuntimeError("model parameter identity or order changed")
-        if tuple(tuple(parameter.shape) for parameter in params) != self._param_shapes:
-            raise RuntimeError("model parameter shapes changed after optimizer construction")
-        for parameter in params:
+        for parameter, expected in zip(params, self._params):
+            if parameter is not expected:
+                raise RuntimeError("model parameter identity or order changed")
+            if parameter.shape != expected.shape:
+                raise RuntimeError("model parameter shapes changed after optimizer construction")
             if parameter.dtype != self.compute_dtype:
                 raise RuntimeError("model parameter dtype changed after optimizer construction")
             if parameter.device != self.device:
@@ -706,9 +726,37 @@ class ZeroOptimizer:
         if dist.get_rank() != self.rank:
             raise RuntimeError(f"process group rank {dist.get_rank()} != {self.rank}")
 
+    def _copy_flat_to_params(self, flat: Tensor) -> None:
+        with torch.no_grad():
+            for parameter, (start, end) in zip(
+                self._params, self._param_spans
+            ):
+                parameter.copy_(flat.narrow(0, start, end - start).view_as(parameter))
+
     def _reduce_scatter_gradients(self) -> Tensor:
-        grad_flat = flatten_grads(self.model)
-        grad_padded = pad_flat(grad_flat, self.spec)
+        grad_padded = torch.empty(
+            self.spec.padded_numel,
+            dtype=self.compute_dtype,
+            device=self.device,
+        )
+        if self.total_numel < self.spec.padded_numel:
+            grad_padded[self.total_numel :].zero_()
+        for parameter, (start, end) in zip(
+            self._params, self._param_spans
+        ):
+            grad = parameter.grad
+            if grad is None:
+                grad_padded[start:end].zero_()
+                continue
+            if grad.dtype != parameter.dtype:
+                raise ValueError(
+                    f"gradient dtype {grad.dtype} does not match parameter dtype {parameter.dtype}"
+                )
+            if grad.device != parameter.device:
+                raise ValueError(
+                    f"gradient device {grad.device} does not match parameter device {parameter.device}"
+                )
+            grad_padded[start:end].copy_(grad.detach().reshape(-1))
         if self.world_size == 1:
             return grad_padded.narrow(0, 0, self.spec.shard_numel)
         grad_shard = torch.empty(
@@ -735,7 +783,7 @@ class ZeroOptimizer:
         bias_correction1 = 1.0 - beta1 ** self.step_count
         bias_correction2 = 1.0 - beta2 ** self.step_count
         if self.weight_decay:
-            grad_fp32 = grad_fp32.add(self.master, alpha=self.weight_decay)
+            grad_fp32.add_(self.master, alpha=self.weight_decay)
         self.exp_avg.mul_(beta1).add_(grad_fp32, alpha=1.0 - beta1)
         self.exp_avg_sq.mul_(beta2).addcmul_(
             grad_fp32, grad_fp32, value=1.0 - beta2
@@ -750,7 +798,10 @@ class ZeroOptimizer:
         )
 
     def _allgather_parameters(self) -> None:
-        param_shard = self.master.to(self.compute_dtype)
+        if self.compute_dtype == torch.float32:
+            param_shard = self.master
+        else:
+            param_shard = self.master.to(self.compute_dtype)
         if self.world_size == 1:
             full = param_shard
         else:
@@ -762,7 +813,7 @@ class ZeroOptimizer:
             dist.all_gather_into_tensor(full, param_shard)
             self.comm.allgather_calls += 1
             self.comm.allgather_bytes += full.numel() * full.element_size()
-        unflatten_into(self.model, full.narrow(0, 0, self.total_numel))
+        self._copy_flat_to_params(full[: self.total_numel])
 
     def step(self) -> None:
         self._validate_model()
@@ -807,7 +858,7 @@ def _step_record(step: int, loss: float, flat: Tensor) -> StepRecord:
     return {
         "step": step,
         "loss": loss,
-        "param_sum": float(flat.double().sum()),
+        "param_sum": float(flat.sum(dtype=torch.float64).item()),
     }
 
 

@@ -400,6 +400,7 @@ class Pipeline(nn.Module):
         if any(not math.isfinite(value) or value <= 0.0 for value in cycles):
             raise ValueError("stage_cycles must be finite and positive")
         self.stage_cycles = cycles
+        self._trace: ScheduleTrace | None = None
 
     def forward(self, inputs: Tensor) -> Tensor:
         """Full-batch inference through all stages; training uses ``step``."""
@@ -435,20 +436,27 @@ class Pipeline(nn.Module):
         self._validate_step_inputs(inputs, targets)
 
         self.zero_grad(set_to_none=True)
-        trace = build_trace(
-            self.schedule,
-            len(self.stages),
-            self.num_microbatches,
-            self.stage_cycles,
-        )
+        trace = self._trace
+        if trace is None:
+            trace = build_trace(
+                self.schedule,
+                len(self.stages),
+                self.num_microbatches,
+                self.stage_cycles,
+            )
+            self._trace = trace
         x_micro = list(inputs.chunk(self.num_microbatches))
         y_micro = list(targets.chunk(self.num_microbatches))
-        microbatch_losses = [0.0] * self.num_microbatches
-        loss_seen = [False] * self.num_microbatches
-        forward_store: dict[tuple[int, int], tuple[Tensor, Tensor]] = {}
-        grad_store: dict[tuple[int, int], Tensor] = {}
-        in_flight_activations = [0] * len(self.stages)
-        peak_in_flight_activations = [0] * len(self.stages)
+        loss_tensors: list[Tensor | None] = [None] * self.num_microbatches
+        num_stages = len(self.stages)
+        forward_store: list[list[tuple[Tensor, Tensor] | None]] = [
+            [None] * self.num_microbatches for _ in range(num_stages)
+        ]
+        grad_store: list[list[Tensor | None]] = [
+            [None] * self.num_microbatches for _ in range(num_stages)
+        ]
+        in_flight_activations = [0] * num_stages
+        peak_in_flight_activations = [0] * num_stages
 
         for op in trace.ops:
             stage_index = op.stage
@@ -457,10 +465,13 @@ class Pipeline(nn.Module):
                 if stage_index == 0:
                     source = x_micro[microbatch]
                 else:
-                    source = forward_store[(stage_index - 1, microbatch)][1]
+                    previous = forward_store[stage_index - 1][microbatch]
+                    if previous is None:
+                        raise RuntimeError("incomplete pipeline execution")
+                    source = previous[1]
                 leaf = source.detach().requires_grad_(True)
                 output = self.stages[stage_index](leaf)
-                forward_store[(stage_index, microbatch)] = (leaf, output)
+                forward_store[stage_index][microbatch] = (leaf, output)
                 in_flight_activations[stage_index] += 1
                 peak_in_flight_activations[stage_index] = max(
                     peak_in_flight_activations[stage_index],
@@ -468,31 +479,53 @@ class Pipeline(nn.Module):
                 )
                 continue
 
-            leaf, output = forward_store[(stage_index, microbatch)]
-            if stage_index == len(self.stages) - 1:
+            entry = forward_store[stage_index][microbatch]
+            if entry is None:
+                raise RuntimeError("incomplete pipeline execution")
+            leaf, output = entry
+            if stage_index == num_stages - 1:
                 raw_loss = F.cross_entropy(output, y_micro[microbatch])
-                microbatch_losses[microbatch] = raw_loss.item()
-                loss_seen[microbatch] = True
+                loss_tensors[microbatch] = raw_loss.detach()
                 torch.autograd.backward(raw_loss / self.num_microbatches)
                 incoming = leaf.grad
             else:
-                incoming_grad = grad_store.pop((stage_index + 1, microbatch))
+                incoming_grad = grad_store[stage_index + 1][microbatch]
+                if incoming_grad is None:
+                    raise RuntimeError("incomplete pipeline execution")
+                grad_store[stage_index + 1][microbatch] = None
                 torch.autograd.backward(output, grad_tensors=incoming_grad)
                 incoming = leaf.grad
             if incoming is None:
                 raise RuntimeError("stage backward produced no input gradient")
             if stage_index > 0:
-                grad_store[(stage_index, microbatch)] = incoming
-            forward_store.pop((stage_index, microbatch))
+                grad_store[stage_index][microbatch] = incoming
+            forward_store[stage_index][microbatch] = None
             in_flight_activations[stage_index] -= 1
 
-        if forward_store or grad_store or any(in_flight_activations):
+        if (
+            any(
+                entry is not None
+                for row in forward_store
+                for entry in row
+            )
+            or any(
+                entry is not None
+                for row in grad_store
+                for entry in row
+            )
+            or any(in_flight_activations)
+        ):
             raise RuntimeError("incomplete pipeline execution")
-        if not all(loss_seen):
+        if any(loss is None for loss in loss_tensors):
             raise RuntimeError("incomplete pipeline execution")
+        losses = tuple(
+            torch.stack(
+                [loss for loss in loss_tensors if loss is not None]
+            ).tolist()
+        )
         return StepResult(
-            losses=tuple(microbatch_losses),
-            loss=sum(microbatch_losses) / self.num_microbatches,
+            losses=losses,
+            loss=sum(losses) / self.num_microbatches,
             trace=trace,
             measured_activation_high_watermark=tuple(peak_in_flight_activations),
         )
