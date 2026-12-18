@@ -36,7 +36,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from itertools import batched
 from pathlib import Path
-from typing import Any
+from typing import Any, TypedDict
 
 SCHEMA_VERSION = 1
 SHARD_FORMAT_VERSION = 1
@@ -75,6 +75,18 @@ class CheckpointExistsError(CheckpointError):
     """A committed checkpoint already exists for the requested step."""
 
 
+def _shard_filename(rank: int) -> str:
+    return f"rank{rank}.bin"
+
+
+def _shard_tmp_filename(rank: int) -> str:
+    return f"rank{rank}.bin.tmp"
+
+
+def _manifest_tmp_filename() -> str:
+    return MANIFEST_NAME + ".tmp"
+
+
 def _manifest_int(value: object, field: str, minimum: int) -> int:
     if type(value) is not int or value < minimum:
         raise ManifestError(f"{field} must be an integer >= {minimum}")
@@ -92,7 +104,7 @@ def encode_fp16(values: Iterable[float]) -> bytes:
     return bytes(encoded)
 
 
-def decode_fp16(data: bytes) -> array:
+def decode_fp16(data: bytes | bytearray | memoryview) -> array:
     """Decode little-endian IEEE-754 binary16 bytes into fp32 values."""
     if not isinstance(data, (bytes, bytearray, memoryview)):
         raise TypeError("fp16 data must be bytes-like")
@@ -133,7 +145,7 @@ class ShardEntry:
     param_shard_offset: int
     param_shard_numel: int
 
-    def to_dict(self) -> dict[str, int | str]:
+    def to_dict(self) -> ShardEntryDict:
         return {
             "rank": self.rank,
             "path": self.path,
@@ -198,12 +210,9 @@ class ShardManifest:
             raise ManifestError(
                 f"schema_version must be {SCHEMA_VERSION}, got {self.schema_version!r}"
             )
-        if type(self.world_size) is not int or self.world_size < 1:
-            raise ManifestError("world_size must be an integer >= 1")
-        if type(self.step) is not int or self.step < 0:
-            raise ManifestError("step must be an integer >= 0")
-        if type(self.wall_clock_seconds) is not int or self.wall_clock_seconds < 0:
-            raise ManifestError("wall_clock_seconds must be an integer >= 0")
+        _manifest_int(self.world_size, "world_size", 1)
+        _manifest_int(self.step, "step", 0)
+        _manifest_int(self.wall_clock_seconds, "wall_clock_seconds", 0)
         if len(self.shards) != self.world_size:
             raise ManifestError(
                 "manifest declares "
@@ -219,9 +228,10 @@ class ShardManifest:
                     f"shards[{expected_rank}] has rank {entry.rank!r}; "
                     "ranks must be contiguous from 0"
                 )
-            if entry.path != f"rank{entry.rank}.bin":
+            expected_path = _shard_filename(entry.rank)
+            if entry.path != expected_path:
                 raise ManifestError(
-                    f"rank {entry.rank} path must be rank{entry.rank}.bin, "
+                    f"rank {entry.rank} path must be {expected_path}, "
                     f"got {entry.path!r}"
                 )
             if not isinstance(entry.sha256, str) or not SHA256_RE.fullmatch(
@@ -244,7 +254,7 @@ class ShardManifest:
                 )
             offset += entry.param_shard_numel
 
-    def to_dict(self) -> dict[str, Any]:
+    def to_dict(self) -> ShardManifestDict:
         return {
             "world_size": self.world_size,
             "step": self.step,
@@ -324,6 +334,44 @@ class RankState:
         return len(self.master_fp32)
 
 
+class ShardEntryDict(TypedDict):
+    rank: int
+    path: str
+    sha256: str
+    param_shard_offset: int
+    param_shard_numel: int
+
+
+class ShardManifestDict(TypedDict):
+    world_size: int
+    step: int
+    wall_clock_seconds: int
+    shards: list[ShardEntryDict]
+    schema_version: int
+
+
+class ShardHeaderDict(TypedDict):
+    adam_step: int
+    format: str
+    format_version: int
+    param_shard_numel: int
+    param_shard_offset: int
+    rank: int
+    step: int
+
+
+class RankStateDict(TypedDict):
+    param_fp16: bytes
+    master_fp32: array
+    exp_avg_fp32: array
+    exp_avg_sq_fp32: array
+    adam_step: int
+
+
+def _adam_steps(states: Sequence[RankState]) -> set[int]:
+    return {state.adam_step for state in states}
+
+
 def partition_lengths(total_numel: int, world_size: int) -> list[int]:
     """Split a flat vector into contiguous, non-empty rank shards."""
     if type(total_numel) is not int or type(world_size) is not int:
@@ -340,7 +388,7 @@ def partition_lengths(total_numel: int, world_size: int) -> list[int]:
 
 def _shard_header(
     rank: int, offset: int, state: RankState, step: int
-) -> dict[str, int | str]:
+) -> ShardHeaderDict:
     return {
         "adam_step": state.adam_step,
         "format": "checkpoint-shard",
@@ -379,14 +427,14 @@ def _write_shard_tmp(
     step_dir: Path, rank: int, offset: int, state: RankState, step: int
 ) -> ShardEntry:
     blob = _serialize_shard(rank, offset, state, step)
-    tmp_path = step_dir / f"rank{rank}.bin.tmp"
+    tmp_path = step_dir / _shard_tmp_filename(rank)
     with open(tmp_path, "wb") as handle:
         handle.write(blob)
         handle.flush()
         os.fsync(handle.fileno())
     return ShardEntry(
         rank=rank,
-        path=f"rank{rank}.bin",
+        path=_shard_filename(rank),
         sha256=hashlib.sha256(blob).hexdigest(),
         param_shard_offset=offset,
         param_shard_numel=state.numel,
@@ -394,7 +442,7 @@ def _write_shard_tmp(
 
 
 def _write_manifest_tmp(step_dir: Path, manifest: ShardManifest) -> Path:
-    tmp_path = step_dir / (MANIFEST_NAME + ".tmp")
+    tmp_path = step_dir / _manifest_tmp_filename()
     data = manifest.to_json().encode("utf-8")
     with open(tmp_path, "wb") as handle:
         handle.write(data)
@@ -530,11 +578,12 @@ def _header_int(
     return value
 
 
-def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankState:
-    try:
-        raw = path.read_bytes()
-    except OSError as exc:
-        raise ShardIntegrityError(f"cannot read shard {path.name}: {exc}") from exc
+def _parse_shard_header(
+    raw: bytes,
+    path: Path,
+    entry: ShardEntry,
+    manifest: ShardManifest,
+) -> tuple[int, int]:
     if len(raw) < 12:
         raise ShardIntegrityError(f"{path.name}: file is truncated")
     actual_digest = hashlib.sha256(raw).hexdigest()
@@ -543,7 +592,6 @@ def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankS
             f"{path.name}: sha256 mismatch "
             f"(expected {entry.sha256}, got {actual_digest})"
         )
-
     if raw[: len(MAGIC)] != MAGIC:
         raise ShardIntegrityError(f"{path.name}: invalid shard magic")
     header_length = struct.unpack_from("<I", raw, len(MAGIC))[0]
@@ -585,8 +633,16 @@ def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankS
             f"{entry.param_shard_numel}"
         )
     adam_step = _header_int(header, "adam_step", path)
+    return header_end, adam_step
 
-    numel = entry.param_shard_numel
+
+def _decode_shard_payload(
+    raw: bytes,
+    header_end: int,
+    numel: int,
+    adam_step: int,
+    path: Path,
+) -> RankState:
     expected_size = header_end + PAYLOAD_BYTES_PER_ELEMENT * numel
     if len(raw) != expected_size:
         raise ShardIntegrityError(
@@ -607,7 +663,20 @@ def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankS
             adam_step=adam_step,
         )
     except ValueError as exc:
-        raise ShardIntegrityError(f"{path.name}: invalid shard payload: {exc}") from exc
+        raise ShardIntegrityError(
+            f"{path.name}: invalid shard payload: {exc}"
+        ) from exc
+
+
+def _read_shard(path: Path, entry: ShardEntry, manifest: ShardManifest) -> RankState:
+    try:
+        raw = path.read_bytes()
+    except OSError as exc:
+        raise ShardIntegrityError(f"cannot read shard {path.name}: {exc}") from exc
+    header_end, adam_step = _parse_shard_header(raw, path, entry, manifest)
+    return _decode_shard_payload(
+        raw, header_end, entry.param_shard_numel, adam_step, path
+    )
 
 
 @dataclass(frozen=True)
@@ -632,7 +701,7 @@ class LoadedCheckpoint:
             values.extend(rank.master_fp32)
         return values
 
-    def state_dicts(self) -> tuple[dict[str, object], ...]:
+    def state_dicts(self) -> tuple[RankStateDict, ...]:
         return tuple(
             {
                 "param_fp16": rank.param_fp16,
@@ -645,15 +714,12 @@ class LoadedCheckpoint:
         )
 
 
-def save_sharded(
+def _validate_save_inputs(
     state_per_rank: Sequence[RankState],
-    directory: str | Path,
     step: int,
-    *,
-    wall_clock_seconds: int = 0,
-    keep_last: int | None = None,
-) -> Path:
-    """Write one shard per rank and commit the manifest last."""
+    wall_clock_seconds: int,
+    keep_last: int | None,
+) -> tuple[RankState, ...]:
     try:
         states = tuple(state_per_rank)
     except TypeError as exc:
@@ -679,25 +745,25 @@ def save_sharded(
             f"shard lengths {actual_lengths} do not match canonical split "
             f"{expected_lengths}"
         )
-    adam_steps = {state.adam_step for state in states}
-    if len(adam_steps) != 1:
+    if len(_adam_steps(states)) != 1:
         raise ValueError("all ranks must have the same Adam step")
+    return states
 
-    root = Path(directory)
+
+def _reject_existing_or_symlink_step(step_dir: Path, step: int) -> None:
+    if step_dir.is_symlink():
+        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
+    if (step_dir / MANIFEST_NAME).exists():
+        raise CheckpointExistsError(
+            f"checkpoint already committed for step {step} at {step_dir}"
+        )
+
+
+def _prepare_step_dir(root: Path, step: int) -> Path:
     step_dir = root / _step_dir_name(step)
-    if step_dir.is_symlink():
-        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
-    if (step_dir / MANIFEST_NAME).exists():
-        raise CheckpointExistsError(
-            f"checkpoint already committed for step {step} at {step_dir}"
-        )
+    _reject_existing_or_symlink_step(step_dir, step)
     _mkdir_durable(root)
-    if step_dir.is_symlink():
-        raise CheckpointError(f"step path must not be a symlink: {step_dir}")
-    if (step_dir / MANIFEST_NAME).exists():
-        raise CheckpointExistsError(
-            f"checkpoint already committed for step {step} at {step_dir}"
-        )
+    _reject_existing_or_symlink_step(step_dir, step)
     if step_dir.exists() and not step_dir.is_dir():
         raise CheckpointError(f"step path is not a directory: {step_dir}")
     committed = _committed_step_dirs(root)
@@ -709,8 +775,12 @@ def save_sharded(
     _mkdir_durable(step_dir, reject_symlink_leaf=True)
     _clean_uncommitted(step_dir)
     _fsync_dir(root)
+    return step_dir
 
-    entries: list[ShardEntry] = []
+
+def _write_shard_entries(
+    step_dir: Path, states: Sequence[RankState], step: int
+) -> list[ShardEntry]:
     offset = 0
     with ThreadPoolExecutor(
         max_workers=len(states), thread_name_prefix="ckpt-shard"
@@ -723,6 +793,37 @@ def save_sharded(
             offset += state.numel
         entries = [future.result() for future in futures]
     entries.sort(key=lambda entry: entry.rank)
+    return entries
+
+
+def _commit_manifest_files(
+    step_dir: Path, entries: Sequence[ShardEntry], manifest_tmp: Path
+) -> None:
+    for entry in entries:
+        _replace(
+            step_dir / _shard_tmp_filename(entry.rank),
+            step_dir / entry.path,
+        )
+    _fsync_dir(step_dir)
+    _replace(manifest_tmp, step_dir / MANIFEST_NAME)
+    _fsync_dir(step_dir)
+
+
+def save_sharded(
+    state_per_rank: Sequence[RankState],
+    directory: str | Path,
+    step: int,
+    *,
+    wall_clock_seconds: int = 0,
+    keep_last: int | None = None,
+) -> Path:
+    """Write one shard per rank and commit the manifest last."""
+    states = _validate_save_inputs(
+        state_per_rank, step, wall_clock_seconds, keep_last
+    )
+    root = Path(directory)
+    step_dir = _prepare_step_dir(root, step)
+    entries = _write_shard_entries(step_dir, states, step)
 
     manifest = ShardManifest(
         world_size=len(states),
@@ -731,15 +832,7 @@ def save_sharded(
         shards=tuple(entries),
     )
     manifest_tmp = _write_manifest_tmp(step_dir, manifest)
-
-    for entry in entries:
-        _replace(
-            step_dir / (entry.path + ".tmp"),
-            step_dir / entry.path,
-        )
-    _fsync_dir(step_dir)
-    _replace(manifest_tmp, step_dir / MANIFEST_NAME)
-    _fsync_dir(step_dir)
+    _commit_manifest_files(step_dir, entries, manifest_tmp)
 
     if keep_last is not None:
         try:
@@ -754,12 +847,9 @@ def save_sharded(
 _replace = os.replace
 
 
-def load_sharded(directory: str | Path, expected_world_size: int) -> LoadedCheckpoint:
-    """Load and fully verify the newest committed checkpoint."""
-    if type(expected_world_size) is not int or expected_world_size < 1:
-        raise ValueError("expected_world_size must be an integer >= 1")
-    checkpoint_dir = _resolve_checkpoint_dir(directory)
-    manifest = _read_manifest(checkpoint_dir)
+def _validate_checkpoint_dir_step(
+    checkpoint_dir: Path, manifest: ShardManifest
+) -> None:
     match = STEP_DIR_RE.fullmatch(checkpoint_dir.name)
     if match is not None:
         dir_step = int(match.group(1))
@@ -771,12 +861,11 @@ def load_sharded(directory: str | Path, expected_world_size: int) -> LoadedCheck
                 f"checkpoint directory {checkpoint_dir.name} does not match "
                 f"manifest step {manifest.step}"
             )
-    if manifest.world_size != expected_world_size:
-        raise WorldSizeMismatchError(
-            f"checkpoint world_size={manifest.world_size} does not match "
-            f"expected_world_size={expected_world_size}"
-        )
 
+
+def _validate_shard_set_on_disk(
+    checkpoint_dir: Path, manifest: ShardManifest
+) -> None:
     expected_paths = {entry.path for entry in manifest.shards}
     on_disk = {
         path.name
@@ -793,12 +882,27 @@ def load_sharded(directory: str | Path, expected_world_size: int) -> LoadedCheck
             f"missing={missing}, unexpected={unexpected}"
         )
 
+
+def load_sharded(directory: str | Path, expected_world_size: int) -> LoadedCheckpoint:
+    """Load and fully verify the newest committed checkpoint."""
+    if type(expected_world_size) is not int or expected_world_size < 1:
+        raise ValueError("expected_world_size must be an integer >= 1")
+    checkpoint_dir = _resolve_checkpoint_dir(directory)
+    manifest = _read_manifest(checkpoint_dir)
+    _validate_checkpoint_dir_step(checkpoint_dir, manifest)
+    if manifest.world_size != expected_world_size:
+        raise WorldSizeMismatchError(
+            f"checkpoint world_size={manifest.world_size} does not match "
+            f"expected_world_size={expected_world_size}"
+        )
+    _validate_shard_set_on_disk(checkpoint_dir, manifest)
+
     ranks: list[RankState] = []
     for entry in manifest.shards:
         ranks.append(
             _read_shard(checkpoint_dir / entry.path, entry, manifest)
         )
-    adam_steps = {rank.adam_step for rank in ranks}
+    adam_steps = _adam_steps(ranks)
     if len(adam_steps) != 1:
         raise ShardIntegrityError(
             f"shards disagree on Adam step: {sorted(adam_steps)}"
@@ -926,7 +1030,7 @@ def unshard_states(states: Sequence[RankState]) -> TrainingState:
     state_list = tuple(states)
     if not state_list:
         raise ValueError("states must not be empty")
-    adam_steps = {state.adam_step for state in state_list}
+    adam_steps = _adam_steps(state_list)
     if len(adam_steps) != 1:
         raise ValueError("all ranks must have the same Adam step")
     param_fp16 = b"".join(state.param_fp16 for state in state_list)
@@ -946,38 +1050,29 @@ def unshard_states(states: Sequence[RankState]) -> TrainingState:
     )
 
 
-def run_demo(args: argparse.Namespace) -> int:
-    if type(args.world_size) is not int or args.world_size < 1:
-        raise ValueError("world_size must be an integer >= 1")
-    if type(args.total_numel) is not int or args.total_numel < args.world_size:
-        raise ValueError("total_numel must be an integer >= world_size")
-    if type(args.checkpoint_step) is not int or args.checkpoint_step < 0:
-        raise ValueError("checkpoint_step must be an integer >= 0")
-    if type(args.resume_steps) is not int or args.resume_steps < 0:
-        raise ValueError("resume_steps must be an integer >= 0")
+@dataclass(frozen=True)
+class DemoConfig:
+    dir: Path | None
+    world_size: int
+    total_numel: int
+    checkpoint_step: int
+    resume_steps: int
 
-    root = (
-        Path(args.dir)
-        if args.dir is not None
-        else Path(tempfile.mkdtemp(prefix="sharded-checkpoint-demo-"))
-    )
-    started = time.perf_counter()
-    initial = make_training_state(args.total_numel)
-    before_save = train_steps(initial, args.checkpoint_step)
-    states = shard_training_state(before_save, args.world_size)
-    wall_clock_seconds = int(time.perf_counter() - started)
-    step_dir = save_sharded(
-        states,
-        root,
-        args.checkpoint_step,
-        wall_clock_seconds=wall_clock_seconds,
-        keep_last=3,
-    )
-    loaded = load_sharded(root, args.world_size)
 
-    if loaded.step != args.checkpoint_step:
+def _verify_loaded_state(
+    loaded: LoadedCheckpoint,
+    before_save: TrainingState,
+    states: Sequence[RankState],
+    world_size: int,
+    checkpoint_step: int,
+) -> None:
+    if len(loaded.ranks) != world_size:
         raise CheckpointError(
-            f"loaded step {loaded.step} != requested {args.checkpoint_step}"
+            f"loaded {len(loaded.ranks)} ranks, expected {world_size}"
+        )
+    if loaded.step != checkpoint_step:
+        raise CheckpointError(
+            f"loaded step {loaded.step} != requested {checkpoint_step}"
         )
     if loaded.flat_param_fp16() != before_save.param_fp16:
         raise CheckpointError("flattened fp16 parameters changed across the round trip")
@@ -994,12 +1089,10 @@ def run_demo(args: argparse.Namespace) -> int:
         ):
             raise CheckpointError(f"rank {rank} state changed across the round trip")
 
-    reference = train_steps(
-        initial, args.checkpoint_step + args.resume_steps
-    )
-    resumed = train_steps(
-        unshard_states(loaded.ranks), args.resume_steps
-    )
+
+def _verify_resumed_state(
+    reference: TrainingState, resumed: TrainingState
+) -> float:
     max_delta = max(
         (
             abs(left - right)
@@ -1021,27 +1114,87 @@ def run_demo(args: argparse.Namespace) -> int:
         raise CheckpointError(
             f"resumed state differs from the uninterrupted run (max delta {max_delta})"
         )
+    return max_delta
 
-    print(f"checkpoint root: {root}")
-    print(f"step directory: {step_dir}")
-    print("rank  path        numel  file_bytes  sha256[:12]")
+
+def _format_demo_report(
+    root: Path,
+    step_dir: Path,
+    loaded: LoadedCheckpoint,
+    max_delta: float,
+) -> list[str]:
+    lines = [
+        f"checkpoint root: {root}",
+        f"step directory: {step_dir}",
+        "rank  path        numel  file_bytes  sha256[:12]",
+    ]
     for entry in loaded.manifest.shards:
         shard_bytes = (step_dir / entry.path).stat().st_size
-        print(
+        lines.append(
             f"{entry.rank:>4}  {entry.path:<10} {entry.param_shard_numel:>5} "
             f"{shard_bytes:>11}  {entry.sha256[:12]}"
         )
-    print(
-        f"manifest: {step_dir / MANIFEST_NAME} "
-        f"(world_size={loaded.manifest.world_size}, step={loaded.manifest.step}, "
-        f"shards={len(loaded.manifest.shards)}, "
-        f"schema_version={loaded.manifest.schema_version})"
+    lines.extend(
+        [
+            f"manifest: {step_dir / MANIFEST_NAME} "
+            f"(world_size={loaded.manifest.world_size}, step={loaded.manifest.step}, "
+            f"shards={len(loaded.manifest.shards)}, "
+            f"schema_version={loaded.manifest.schema_version})",
+            f"reloaded {len(loaded.ranks)} ranks; "
+            f"flat fp16 params: {len(loaded.flat_param_fp16())} bytes",
+            "byte-equal shards: PASS",
+            f"resume exact: PASS (max |delta|={max_delta})",
+            "ALL CHECKS PASSED",
+        ]
     )
-    print(f"reloaded {len(loaded.ranks)} ranks; "
-          f"flat fp16 params: {len(loaded.flat_param_fp16())} bytes")
-    print("byte-equal shards: PASS")
-    print(f"resume exact: PASS (max |delta|={max_delta})")
-    print("ALL CHECKS PASSED")
+    return lines
+
+
+def run_demo(config: DemoConfig) -> int:
+    if type(config.world_size) is not int or config.world_size < 1:
+        raise ValueError("world_size must be an integer >= 1")
+    if type(config.total_numel) is not int or config.total_numel < config.world_size:
+        raise ValueError("total_numel must be an integer >= world_size")
+    if type(config.checkpoint_step) is not int or config.checkpoint_step < 0:
+        raise ValueError("checkpoint_step must be an integer >= 0")
+    if type(config.resume_steps) is not int or config.resume_steps < 0:
+        raise ValueError("resume_steps must be an integer >= 0")
+
+    root = (
+        Path(config.dir)
+        if config.dir is not None
+        else Path(tempfile.mkdtemp(prefix="sharded-checkpoint-demo-"))
+    )
+    started = time.perf_counter()
+    initial = make_training_state(config.total_numel)
+    before_save = train_steps(initial, config.checkpoint_step)
+    states = shard_training_state(before_save, config.world_size)
+    wall_clock_seconds = int(time.perf_counter() - started)
+    step_dir = save_sharded(
+        states,
+        root,
+        config.checkpoint_step,
+        wall_clock_seconds=wall_clock_seconds,
+        keep_last=3,
+    )
+    loaded = load_sharded(root, config.world_size)
+    _verify_loaded_state(
+        loaded,
+        before_save,
+        states,
+        config.world_size,
+        config.checkpoint_step,
+    )
+
+    reference = train_steps(
+        initial, config.checkpoint_step + config.resume_steps
+    )
+    resumed = train_steps(
+        unshard_states(loaded.ranks), config.resume_steps
+    )
+    max_delta = _verify_resumed_state(reference, resumed)
+    for line in _format_demo_report(root, step_dir, loaded, max_delta):
+        print(line)
     return 0
 
 
@@ -1066,7 +1219,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
     try:
-        return run_demo(args)
+        config = DemoConfig(
+            dir=args.dir,
+            world_size=args.world_size,
+            total_numel=args.total_numel,
+            checkpoint_step=args.checkpoint_step,
+            resume_steps=args.resume_steps,
+        )
+        return run_demo(config)
     except ValueError as exc:
         parser.error(str(exc))
 

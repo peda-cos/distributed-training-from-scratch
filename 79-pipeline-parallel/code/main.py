@@ -18,7 +18,7 @@ import platform
 import warnings
 from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Literal, TypeAlias, cast
+from typing import Literal, TypeAlias
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
 
@@ -28,6 +28,11 @@ import torch.nn.functional as F  # noqa: E402
 
 Tensor: TypeAlias = torch.Tensor
 ScheduleName = Literal["gpipe", "1f1b"]
+OpKind: TypeAlias = Literal["forward", "backward"]
+StageProgram: TypeAlias = tuple[OpKind, int]
+HandoffOp: TypeAlias = Literal["send", "recv"]
+HandoffProgram: TypeAlias = tuple[HandoffOp, HandoffOp]
+SCHEDULES: tuple[ScheduleName, ...] = ("gpipe", "1f1b")
 
 HIDDEN_DIM = 16
 NUM_CLASSES = 4
@@ -49,7 +54,7 @@ class Op:
 
     stage: int
     microbatch: int
-    kind: Literal["forward", "backward"]
+    kind: OpKind
     start: float
     end: float
 
@@ -70,7 +75,7 @@ class ScheduleTrace:
 
 
 def _validate_schedule(schedule: str, num_stages: int, num_microbatches: int) -> None:
-    if schedule not in ("gpipe", "1f1b"):
+    if schedule not in SCHEDULES:
         raise ValueError(f"unknown schedule {schedule!r}; expected 'gpipe' or '1f1b'")
     if num_stages <= 0:
         raise ValueError("num_stages must be positive")
@@ -82,7 +87,7 @@ def build_orders(
     schedule: ScheduleName,
     num_stages: int,
     num_microbatches: int,
-) -> list[list[tuple[str, int]]]:
+) -> list[list[StageProgram]]:
     """Return each stage's fixed forward/backward program.
 
     GPipe performs every forward before any backward.  1F1B gives stage ``s``
@@ -93,7 +98,7 @@ def build_orders(
 
     _validate_schedule(schedule, num_stages, num_microbatches)
     m = num_microbatches
-    orders: list[list[tuple[str, int]]] = []
+    orders: list[list[StageProgram]] = []
     for stage in range(num_stages):
         if schedule == "gpipe":
             program = [("forward", microbatch) for microbatch in range(m)]
@@ -111,17 +116,10 @@ def build_orders(
     return orders
 
 
-def simulate_schedule(
-    orders: Sequence[Sequence[tuple[str, int]]],
+def _validate_simulation_inputs(
+    orders: Sequence[Sequence[StageProgram]],
     stage_cycles: Sequence[float],
-) -> ScheduleTrace:
-    """Simulate a pipeline schedule with one operation per stage at a time.
-
-    The list scheduler always picks the ready operation with the smallest
-    ``(start, stage, forward-first, microbatch)`` key.  This is deterministic
-    and, with equal cycles, reproduces the closed-form bubble.
-    """
-
+) -> tuple[tuple[float, ...], int, int]:
     if not orders:
         raise ValueError("orders must contain at least one stage")
     num_stages = len(orders)
@@ -141,10 +139,29 @@ def simulate_schedule(
             raise ValueError(
                 f"stage {stage} must contain each forward and backward exactly once"
             )
+    return cycles, num_stages, num_microbatches
+
+
+def simulate_schedule(
+    orders: Sequence[Sequence[StageProgram]],
+    stage_cycles: Sequence[float],
+) -> ScheduleTrace:
+    """Simulate a pipeline schedule with one operation per stage at a time.
+
+    The list scheduler always picks the ready operation with the smallest
+    ``(start, stage, forward-first, microbatch)`` key.  This is deterministic
+    and, with equal cycles, reproduces the closed-form bubble.
+    """
+
+    cycles, num_stages, num_microbatches = _validate_simulation_inputs(
+        orders, stage_cycles
+    )
 
     indices = [0] * num_stages
-    free = [0.0] * num_stages
-    done: dict[tuple[int, int, str], tuple[float, float]] = {}
+    stage_free_at = [0.0] * num_stages
+    completed_intervals: dict[
+        tuple[int, int, OpKind], tuple[float, float]
+    ] = {}
     ops: list[Op] = []
     total_ops = 2 * num_microbatches * num_stages
 
@@ -154,20 +171,26 @@ def simulate_schedule(
             if indices[stage] >= len(orders[stage]):
                 continue
             kind, microbatch = orders[stage][indices[stage]]
-            earliest = free[stage]
+            earliest = stage_free_at[stage]
             if kind == "forward":
                 if stage > 0:
-                    dependency = done.get((stage - 1, microbatch, "forward"))
+                    dependency = completed_intervals.get(
+                        (stage - 1, microbatch, "forward")
+                    )
                     if dependency is None:
                         continue
                     earliest = max(earliest, dependency[1])
             else:
-                dependency = done.get((stage, microbatch, "forward"))
+                dependency = completed_intervals.get(
+                    (stage, microbatch, "forward")
+                )
                 if dependency is None:
                     continue
                 earliest = max(earliest, dependency[1])
                 if stage < num_stages - 1:
-                    dependency = done.get((stage + 1, microbatch, "backward"))
+                    dependency = completed_intervals.get(
+                        (stage + 1, microbatch, "backward")
+                    )
                     if dependency is None:
                         continue
                     earliest = max(earliest, dependency[1])
@@ -179,17 +202,9 @@ def simulate_schedule(
             raise RuntimeError("pipeline schedule deadlocked")
         start, stage, kind, microbatch = best[0][0], best[1], best[2], best[3]
         end = start + cycles[stage]
-        free[stage] = end
-        done[(stage, microbatch, kind)] = (start, end)
-        ops.append(
-            Op(
-                stage,
-                microbatch,
-                cast(Literal["forward", "backward"], kind),
-                start,
-                end,
-            )
-        )
+        stage_free_at[stage] = end
+        completed_intervals[(stage, microbatch, kind)] = (start, end)
+        ops.append(Op(stage, microbatch, kind, start, end))
         indices[stage] += 1
 
     makespan = max(op.end for op in ops)
@@ -259,11 +274,17 @@ def _gantt_cell_width(num_microbatches: int) -> int:
     return 1 + len(str(num_microbatches - 1))
 
 
+def _gantt_layout(trace: ScheduleTrace) -> tuple[int, int]:
+    return (
+        _gantt_cell_width(trace.num_microbatches),
+        max(0, math.ceil(trace.makespan - 1e-9)),
+    )
+
+
 def gantt_rows(trace: ScheduleTrace) -> tuple[str, ...]:
     """Render one fixed-width string per stage; idle cells use dots."""
 
-    width = _gantt_cell_width(trace.num_microbatches)
-    cells = max(0, math.ceil(trace.makespan - 1e-9))
+    width, cells = _gantt_layout(trace)
     idle = "." * width
     rows: list[str] = []
     for stage in range(trace.num_stages):
@@ -287,8 +308,7 @@ def gantt_rows(trace: ScheduleTrace) -> tuple[str, ...]:
 def render_gantt(trace: ScheduleTrace) -> str:
     """Render a stage-by-cycle Gantt chart with a digit ruler."""
 
-    width = _gantt_cell_width(trace.num_microbatches)
-    cells = max(0, math.ceil(trace.makespan - 1e-9))
+    width, cells = _gantt_layout(trace)
     ruler = "".join(str(cycle % 10) * width for cycle in range(cells))
     lines = [f"{'':<10}{ruler}"]
     for stage, row in enumerate(gantt_rows(trace)):
@@ -329,7 +349,9 @@ class RunConfig:
 class PipelineStage(nn.Module):
     """One pipeline stage: a small module whose input and output are activations."""
 
-    def __init__(self, layers: Sequence[nn.Module], simulated_cycles: float = 1.0):
+    def __init__(
+        self, layers: Sequence[nn.Module], simulated_cycles: float = 1.0
+    ) -> None:
         super().__init__()
         if not layers:
             raise ValueError("a pipeline stage needs at least one layer")
@@ -359,7 +381,7 @@ class Pipeline(nn.Module):
         num_microbatches: int,
         schedule: ScheduleName = "gpipe",
         stage_cycles: Sequence[float] | None = None,
-    ):
+    ) -> None:
         super().__init__()
         if not stages:
             raise ValueError("Pipeline needs at least one stage")
@@ -393,9 +415,7 @@ class Pipeline(nn.Module):
         units = [unit for stage in self.stages for unit in stage.body]
         return nn.Sequential(*units)
 
-    def step(self, inputs: Tensor, targets: Tensor) -> StepResult:
-        """Run one pipeline step and accumulate parameter gradients."""
-
+    def _validate_step_inputs(self, inputs: Tensor, targets: Tensor) -> int:
         if inputs.ndim != 2:
             raise ValueError("inputs must be two-dimensional")
         if targets.ndim != 1:
@@ -407,6 +427,12 @@ class Pipeline(nn.Module):
             raise ValueError("batch must be non-empty")
         if batch % self.num_microbatches != 0:
             raise ValueError("batch_size must be divisible by num_microbatches")
+        return batch
+
+    def step(self, inputs: Tensor, targets: Tensor) -> StepResult:
+        """Run one pipeline step and accumulate parameter gradients."""
+
+        self._validate_step_inputs(inputs, targets)
 
         self.zero_grad(set_to_none=True)
         trace = build_trace(
@@ -421,8 +447,8 @@ class Pipeline(nn.Module):
         loss_seen = [False] * self.num_microbatches
         forward_store: dict[tuple[int, int], tuple[Tensor, Tensor]] = {}
         grad_store: dict[tuple[int, int], Tensor] = {}
-        pending = [0] * len(self.stages)
-        peak_pending = [0] * len(self.stages)
+        in_flight_activations = [0] * len(self.stages)
+        peak_in_flight_activations = [0] * len(self.stages)
 
         for op in trace.ops:
             stage_index = op.stage
@@ -435,9 +461,10 @@ class Pipeline(nn.Module):
                 leaf = source.detach().requires_grad_(True)
                 output = self.stages[stage_index](leaf)
                 forward_store[(stage_index, microbatch)] = (leaf, output)
-                pending[stage_index] += 1
-                peak_pending[stage_index] = max(
-                    peak_pending[stage_index], pending[stage_index]
+                in_flight_activations[stage_index] += 1
+                peak_in_flight_activations[stage_index] = max(
+                    peak_in_flight_activations[stage_index],
+                    in_flight_activations[stage_index],
                 )
                 continue
 
@@ -457,9 +484,9 @@ class Pipeline(nn.Module):
             if stage_index > 0:
                 grad_store[(stage_index, microbatch)] = incoming
             forward_store.pop((stage_index, microbatch))
-            pending[stage_index] -= 1
+            in_flight_activations[stage_index] -= 1
 
-        if forward_store or grad_store or any(pending):
+        if forward_store or grad_store or any(in_flight_activations):
             raise RuntimeError("incomplete pipeline execution")
         if not all(loss_seen):
             raise RuntimeError("incomplete pipeline execution")
@@ -467,7 +494,7 @@ class Pipeline(nn.Module):
             losses=tuple(microbatch_losses),
             loss=sum(microbatch_losses) / self.num_microbatches,
             trace=trace,
-            measured_activation_high_watermark=tuple(peak_pending),
+            measured_activation_high_watermark=tuple(peak_in_flight_activations),
         )
 
 
@@ -637,6 +664,36 @@ def transformer_layer_costs(
     return costs
 
 
+def stage_cycles_from_flops(
+    assignment: StageAssignment, reference_flops: int
+) -> list[float]:
+    return [flops / reference_flops for flops in assignment.flops]
+
+
+def stage_flop_shares(assignment: StageAssignment) -> list[float]:
+    if not assignment.flops:
+        return []
+    largest = max(assignment.flops)
+    return [flops / largest for flops in assignment.flops]
+
+
+def _validate_partition_request(
+    costs: Sequence[LayerCost],
+    num_stages: int,
+    axis: Literal["params", "flops"],
+) -> list[int]:
+    if axis not in ("params", "flops"):
+        raise ValueError("axis must be 'params' or 'flops'")
+    if not costs:
+        raise ValueError("costs must not be empty")
+    if num_stages <= 0 or num_stages > len(costs):
+        raise ValueError("num_stages must be between 1 and the layer count")
+    values = [int(getattr(layer, axis)) for layer in costs]
+    if any(value < 0 for value in values):
+        raise ValueError("layer costs must be non-negative")
+    return values
+
+
 def partition_even(
     costs: Sequence[LayerCost],
     num_stages: int,
@@ -648,16 +705,7 @@ def partition_even(
     without the tie ambiguity of a bare minimax objective.
     """
 
-    if axis not in ("params", "flops"):
-        raise ValueError("axis must be 'params' or 'flops'")
-    if not costs:
-        raise ValueError("costs must not be empty")
-    if num_stages <= 0 or num_stages > len(costs):
-        raise ValueError("num_stages must be between 1 and the layer count")
-
-    values = [int(getattr(layer, axis)) for layer in costs]
-    if any(value < 0 for value in values):
-        raise ValueError("layer costs must be non-negative")
+    values = _validate_partition_request(costs, num_stages, axis)
     prefix = [0]
     for value in values:
         prefix.append(prefix[-1] + value)
@@ -709,7 +757,7 @@ def partition_even(
 # ---------------------------------------------------------------------------
 
 
-def exchange_order(rank: int) -> tuple[str, str]:
+def exchange_order(rank: int) -> HandoffProgram:
     """Even ranks send first; odd ranks receive first."""
 
     if rank < 0:
@@ -723,7 +771,7 @@ class ExchangeResult:
     steps: int
 
 
-def simulate_exchange(orders: Sequence[Sequence[str]]) -> ExchangeResult:
+def simulate_exchange(orders: Sequence[Sequence[HandoffOp]]) -> ExchangeResult:
     """Simulate a zero-buffer rendezvous between two adjacent ranks.
 
     A send and receive only complete when both ranks offer the opposite
@@ -758,26 +806,42 @@ def simulate_exchange(orders: Sequence[Sequence[str]]) -> ExchangeResult:
 # ---------------------------------------------------------------------------
 
 
+def build_pipeline_result_report(
+    schedule: ScheduleName,
+    result: StepResult,
+    reference_loss: float,
+    grad_delta: float,
+) -> tuple[list[str], bool]:
+    loss_delta = abs(result.loss - reference_loss)
+    passed = loss_delta <= 1e-5 and grad_delta <= 1e-4
+    status = "PASS" if passed else "FAIL"
+    line = (
+        f"{schedule:<6} loss={result.loss:.6f} ref={reference_loss:.6f} "
+        f"dloss={loss_delta:.2e} max|dw|={grad_delta:.2e} {status}"
+    )
+    return [line], passed
+
+
 def _print_pipeline_result(
-    schedule: str,
+    schedule: ScheduleName,
     result: StepResult,
     reference_loss: float,
     grad_delta: float,
 ) -> bool:
-    loss_delta = abs(result.loss - reference_loss)
-    passed = loss_delta <= 1e-5 and grad_delta <= 1e-4
-    status = "PASS" if passed else "FAIL"
-    print(
-        f"{schedule:<6} loss={result.loss:.6f} ref={reference_loss:.6f} "
-        f"dloss={loss_delta:.2e} max|dw|={grad_delta:.2e} {status}"
+    lines, passed = build_pipeline_result_report(
+        schedule, result, reference_loss, grad_delta
     )
+    for line in lines:
+        print(line)
     return passed
 
 
-def _print_bubble_table() -> bool:
-    print("bubble fraction, N=4 (idle / (useful + idle))")
-    print("M      closed      GPipe      1F1B")
-    print("------------------------------------")
+def build_bubble_report() -> tuple[list[str], bool]:
+    lines = [
+        "bubble fraction, N=4 (idle / (useful + idle))",
+        "M      closed      GPipe      1F1B",
+        "------------------------------------",
+    ]
     passed = True
     for microbatches in (2, 4, 8, 16, 32, 64):
         predicted = bubble_fraction(4, microbatches)
@@ -788,89 +852,129 @@ def _print_bubble_table() -> bool:
             abs(onef1b.idle_fraction - predicted),
         )
         passed = passed and error <= 1e-9
-        print(
+        lines.append(
             f"{microbatches:<6} {predicted * 100:8.2f}% "
-            f"{gpipe.idle_fraction * 100:10.2f}% {onef1b.idle_fraction * 100:10.2f}%"
+            f"{gpipe.idle_fraction * 100:10.2f}% "
+            f"{onef1b.idle_fraction * 100:10.2f}%"
         )
+    return lines, passed
+
+
+def _print_bubble_table() -> bool:
+    lines, passed = build_bubble_report()
+    for line in lines:
+        print(line)
     return passed
 
 
-def _print_activation_table() -> bool:
+def build_activation_report() -> tuple[list[str], bool]:
     gpipe = build_trace("gpipe", 4, 8)
     onef1b = build_trace("1f1b", 4, 8)
-    print("activation high-watermark, M=8, microbatches per stage")
-    print("stage    GPipe    1F1B")
-    print("-----------------------")
+    lines = [
+        "activation high-watermark, M=8, microbatches per stage",
+        "stage    GPipe    1F1B",
+        "-----------------------",
+    ]
     for stage in range(4):
-        print(
+        lines.append(
             f"{stage:<8} {gpipe.activation_high_watermark[stage]:6d} "
             f"{onef1b.activation_high_watermark[stage]:7d}"
         )
-    print(
+    lines.append(
         f"peak     {gpipe.peak_activation_microbatches:6d} "
         f"{onef1b.peak_activation_microbatches:7d}"
     )
     return (
+        lines,
         gpipe.peak_activation_microbatches == 8
-        and onef1b.peak_activation_microbatches <= 4
+        and onef1b.peak_activation_microbatches <= 4,
     )
 
 
-def _print_balance_table() -> bool:
+def _print_activation_table() -> bool:
+    lines, passed = build_activation_report()
+    for line in lines:
+        print(line)
+    return passed
+
+
+def build_balance_report() -> tuple[list[str], bool]:
     costs = transformer_layer_costs()
     params_assignment = partition_even(costs, 4, "params")
     flops_assignment = partition_even(costs, 4, "flops")
     block_flops = costs[1].flops
-    params_cycles = [flops / block_flops for flops in params_assignment.flops]
-    flops_cycles = [flops / block_flops for flops in flops_assignment.flops]
+    params_cycles = stage_cycles_from_flops(params_assignment, block_flops)
+    flops_cycles = stage_cycles_from_flops(flops_assignment, block_flops)
     params_trace = build_trace("gpipe", 4, 8, params_cycles)
     flops_trace = build_trace("gpipe", 4, 8, flops_cycles)
 
-    print("stage balance, 4 stages, 12 blocks + embedding + head")
-    print("axis   stage layers       params        flops  flops/max")
-    print("-----------------------------------------------------------")
+    lines = [
+        "stage balance, 4 stages, 12 blocks + embedding + head",
+        "axis   stage layers       params        flops  flops/max",
+        "-----------------------------------------------------------",
+    ]
     for assignment in (params_assignment, flops_assignment):
-        for stage, (layers, params, flops) in enumerate(
+        shares = stage_flop_shares(assignment)
+        for stage, (layers, params, flops, share) in enumerate(
             zip(
                 assignment.layer_counts,
                 assignment.params,
                 assignment.flops,
+                shares,
             )
         ):
-            print(
+            lines.append(
                 f"{assignment.axis:<6} {stage:<5} {layers:<6} "
-                f"{params:>12,} {flops:>13,} "
-                f"{flops / max(assignment.flops):9.2%}"
+                f"{params:>12,} {flops:>13,} {share:9.2%}"
             )
-        print(
+        lines.append(
             f"{assignment.axis:<6} total  {sum(assignment.layer_counts):<6} "
             f"{assignment.total_params:>12,} {assignment.total_flops:>13,} "
             f"compute utilization {assignment.compute_utilization:.2%}"
         )
     ratio = params_trace.makespan / flops_trace.makespan
-    print(
+    lines.append(
         "simulated makespan, M=8, cycles in block-forward units: "
         f"params={params_trace.makespan:.2f} "
         f"flops={flops_trace.makespan:.2f} ({ratio:.2f}x)"
     )
-    return flops_trace.makespan < params_trace.makespan
+    return lines, flops_trace.makespan < params_trace.makespan
 
 
-def _print_handoff() -> bool:
+def _print_balance_table() -> bool:
+    lines, passed = build_balance_report()
+    for line in lines:
+        print(line)
+    return passed
+
+
+def build_handoff_report() -> tuple[list[str], bool]:
     alternating = simulate_exchange(
         (exchange_order(0), exchange_order(1))
     )
     deadlocked = simulate_exchange(
         (("send", "recv"), ("send", "recv"))
     )
-    print(
+    line = (
         "handoff: even ranks send-first, odd ranks recv-first; "
         f"alternating completed={alternating.completed} "
         f"steps={alternating.steps}; "
         f"both-send-first completed={deadlocked.completed} "
         f"steps={deadlocked.steps}"
     )
-    return alternating.completed and alternating.steps == 2 and not deadlocked.completed
+    return (
+        [line],
+        alternating.completed
+        and alternating.steps == 2
+        and not deadlocked.completed,
+    )
+
+
+def _print_handoff() -> bool:
+    lines, passed = build_handoff_report()
+    for line in lines:
+        print(line)
+    return passed
 
 
 def run_demo(config: RunConfig, show_gantt: bool = True) -> int:
@@ -883,9 +987,9 @@ def run_demo(config: RunConfig, show_gantt: bool = True) -> int:
     )
     inputs, targets = make_batch(config)
     passed = True
-    traces: dict[str, StepResult] = {}
+    traces: dict[ScheduleName, StepResult] = {}
 
-    for schedule in ("gpipe", "1f1b"):
+    for schedule in SCHEDULES:
         pipeline = build_pipeline(config, schedule)
         reference_loss, reference_grads = reference_gradients(
             pipeline, inputs, targets
@@ -898,7 +1002,7 @@ def run_demo(config: RunConfig, show_gantt: bool = True) -> int:
         traces[schedule] = result
 
     if show_gantt:
-        for schedule in ("gpipe", "1f1b"):
+        for schedule in SCHEDULES:
             print(f"\n{schedule} Gantt: F<mb> forward, B<mb> backward, . idle")
             print(render_gantt(traces[schedule].trace))
 

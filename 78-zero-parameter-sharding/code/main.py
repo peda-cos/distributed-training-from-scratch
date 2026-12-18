@@ -25,7 +25,7 @@ import warnings
 from dataclasses import asdict, dataclass
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Sequence
+from typing import Literal, Sequence, TypedDict, cast
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
 
@@ -49,13 +49,36 @@ SHUFFLE_SEED = 99
 DEFAULT_WORLD_SIZE = 4
 COLLECTIVE_TIMEOUT_S = 120
 
-PARAM_TOLERANCE = {torch.float32: 1e-5, torch.bfloat16: 5e-2}
-LOSS_TOLERANCE = {torch.float32: 1e-6, torch.bfloat16: 1e-2}
+DTypeName = Literal["bf16", "fp32"]
+BackendName = Literal["gloo", "nccl"]
+DeviceName = Literal["cpu", "cuda"]
+DTYPES: tuple[DTypeName, DTypeName] = ("bf16", "fp32")
+BACKENDS: tuple[BackendName, BackendName] = ("gloo", "nccl")
+DEVICES: tuple[DeviceName, DeviceName] = ("cpu", "cuda")
+PARAM_TOLERANCE: dict[torch.dtype, float] = {
+    torch.float32: 1e-5,
+    torch.bfloat16: 5e-2,
+}
+LOSS_TOLERANCE: dict[torch.dtype, float] = {
+    torch.float32: 1e-6,
+    torch.bfloat16: 1e-2,
+}
 
 
 # ---------------------------------------------------------------------------
 # Configuration, deterministic model, and data
 # ---------------------------------------------------------------------------
+
+
+def _validate_learning_rate(value: object) -> None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        raise ValueError("lr must be a non-negative finite number")
+    try:
+        numeric = float(value)
+    except OverflowError as exc:
+        raise ValueError("lr must be a non-negative finite number") from exc
+    if not math.isfinite(numeric) or numeric < 0:
+        raise ValueError("lr must be a non-negative finite number")
 
 
 @dataclass(frozen=True)
@@ -67,9 +90,9 @@ class RunConfig:
     lr: float = DEFAULT_LR
     seed: int = DEFAULT_SEED
     data_seed: int = DATA_SEED
-    dtype: str = "bf16"
-    backend: str = "gloo"
-    device: str = "cpu"
+    dtype: DTypeName = "bf16"
+    backend: BackendName = "gloo"
+    device: DeviceName = "cpu"
 
     def __post_init__(self) -> None:
         if self.world_size < 1:
@@ -82,24 +105,14 @@ class RunConfig:
             )
         if self.hidden_dim < 1:
             raise ValueError("hidden_dim must be positive")
-        if (
-            isinstance(self.lr, bool)
-            or not isinstance(self.lr, (int, float))
-        ):
-            raise ValueError("lr must be a non-negative finite number")
-        try:
-            lr_value = float(self.lr)
-        except OverflowError as exc:
-            raise ValueError("lr must be a non-negative finite number") from exc
-        if not math.isfinite(lr_value) or lr_value < 0:
-            raise ValueError("lr must be a non-negative finite number")
+        _validate_learning_rate(self.lr)
         if self.batch_size % self.world_size:
             raise ValueError("batch_size must be divisible by world_size")
-        if self.dtype not in ("bf16", "fp32"):
+        if self.dtype not in DTYPES:
             raise ValueError(f"unsupported dtype {self.dtype!r}")
-        if self.backend not in ("gloo", "nccl"):
+        if self.backend not in BACKENDS:
             raise ValueError(f"unsupported backend {self.backend!r}")
-        if self.device not in ("cpu", "cuda"):
+        if self.device not in DEVICES:
             raise ValueError(f"unsupported device {self.device!r}")
         if self.device == "cpu" and self.backend == "nccl":
             raise ValueError("the nccl backend requires a CUDA device")
@@ -109,6 +122,87 @@ class RunConfig:
     @property
     def torch_dtype(self) -> torch.dtype:
         return torch.bfloat16 if self.dtype == "bf16" else torch.float32
+
+    @property
+    def param_bytes(self) -> int:
+        return 2 if self.dtype == "bf16" else 4
+
+    @property
+    def master_bytes(self) -> int:
+        return 0 if self.dtype == "fp32" else 4
+
+    @property
+    def local_batch_size(self) -> int:
+        return self.batch_size // self.world_size
+
+
+class StepRecord(TypedDict):
+    step: int
+    loss: float
+    param_sum: float
+
+
+class ShardSpecDict(TypedDict):
+    total_numel: int
+    world_size: int
+    rank: int
+    shard_numel: int
+    padded_numel: int
+    start: int
+    end: int
+    local_numel: int
+
+
+class MeasuredMemoryDict(TypedDict):
+    params_bytes: int
+    grads_bytes: int
+    optimizer_bytes: int
+    total_bytes: int
+
+
+class CommStatsDict(TypedDict):
+    reduce_scatter_calls: int
+    allgather_calls: int
+    reduce_scatter_bytes: int
+    allgather_bytes: int
+    calls: int
+    payload_bytes: int
+
+
+class RunConfigDict(TypedDict):
+    world_size: int
+    steps: int
+    batch_size: int
+    hidden_dim: int
+    lr: float
+    seed: int
+    data_seed: int
+    dtype: DTypeName
+    backend: BackendName
+    device: DeviceName
+
+
+class RankPayload(TypedDict):
+    rank: int
+    world_size: int
+    spec: ShardSpecDict
+    compute_dtype: str
+    param_count: int
+    records: list[StepRecord]
+    memory: MeasuredMemoryDict
+    comm: CommStatsDict
+    train_seconds: float
+
+
+def model_num_params(hidden_dim: int = DEFAULT_HIDDEN) -> int:
+    return (
+        INPUT_DIM * hidden_dim
+        + hidden_dim
+        + hidden_dim * hidden_dim
+        + hidden_dim
+        + hidden_dim
+        + 1
+    )
 
 
 class ThreeLayerMLP(nn.Module):
@@ -158,6 +252,22 @@ def batch_indices(step: int, batch_size: int, dataset_size: int, shuffle_seed: i
     generator = torch.Generator().manual_seed(shuffle_seed + step)
     permutation = torch.randperm(dataset_size, generator=generator)
     return permutation[:batch_size]
+
+
+def _select_rank_batch(
+    x: Tensor,
+    y: Tensor,
+    indices: Tensor,
+    rank: int,
+    local_batch: int,
+    device: torch.device,
+    compute_dtype: torch.dtype,
+) -> tuple[Tensor, Tensor]:
+    selected = indices[rank * local_batch : (rank + 1) * local_batch]
+    return (
+        x[selected].to(device=device, dtype=compute_dtype),
+        y[selected].to(device=device, dtype=compute_dtype),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -258,7 +368,7 @@ class ShardSpec:
     def owns_any(self) -> bool:
         return self.start < self.end
 
-    def as_dict(self) -> dict[str, int]:
+    def as_dict(self) -> ShardSpecDict:
         return {
             "total_numel": self.total_numel,
             "world_size": self.world_size,
@@ -350,7 +460,7 @@ class MeasuredMemory:
     optimizer_bytes: int
     total_bytes: int
 
-    def as_dict(self) -> dict[str, int]:
+    def as_dict(self) -> MeasuredMemoryDict:
         return {
             "params_bytes": self.params_bytes,
             "grads_bytes": self.grads_bytes,
@@ -374,7 +484,7 @@ class CommStats:
     def payload_bytes(self) -> int:
         return self.reduce_scatter_bytes + self.allgather_bytes
 
-    def as_dict(self) -> dict[str, int]:
+    def as_dict(self) -> CommStatsDict:
         return {
             "reduce_scatter_calls": self.reduce_scatter_calls,
             "allgather_calls": self.allgather_calls,
@@ -383,6 +493,14 @@ class CommStats:
             "calls": self.calls,
             "payload_bytes": self.payload_bytes,
         }
+
+
+ADAM_BETAS: tuple[float, float] = (0.9, 0.999)
+ADAM_EPS: float = 1e-8
+
+
+def adam_state_layout(shard_numel: int) -> tuple[int, int]:
+    return 4 * shard_numel, 8 * shard_numel
 
 
 def memory_budget(
@@ -497,21 +615,11 @@ class ZeroOptimizer:
         world_size: int,
         rank: int,
         lr: float,
-        betas: tuple[float, float] = (0.9, 0.999),
-        eps: float = 1e-8,
+        betas: tuple[float, float] = ADAM_BETAS,
+        eps: float = ADAM_EPS,
         weight_decay: float = 0.0,
     ) -> None:
-        if (
-            isinstance(lr, bool)
-            or not isinstance(lr, (int, float))
-        ):
-            raise ValueError("lr must be a non-negative finite number")
-        try:
-            lr_value = float(lr)
-        except OverflowError as exc:
-            raise ValueError("lr must be a non-negative finite number") from exc
-        if not math.isfinite(lr_value) or lr < 0:
-            raise ValueError("lr must be a non-negative finite number")
+        _validate_learning_rate(lr)
         beta1, beta2 = betas
         if not (math.isfinite(beta1) and 0 <= beta1 < 1):
             raise ValueError("beta1 must be in [0, 1)")
@@ -598,32 +706,26 @@ class ZeroOptimizer:
         if dist.get_rank() != self.rank:
             raise RuntimeError(f"process group rank {dist.get_rank()} != {self.rank}")
 
-    def step(self) -> None:
-        self._validate_model()
-        if self.world_size > 1 or (
-            dist.is_available() and dist.is_initialized()
-        ):
-            self._require_group()
-
+    def _reduce_scatter_gradients(self) -> Tensor:
         grad_flat = flatten_grads(self.model)
         grad_padded = pad_flat(grad_flat, self.spec)
-
         if self.world_size == 1:
-            grad_shard = grad_padded.narrow(0, 0, self.spec.shard_numel)
-        else:
-            grad_shard = torch.empty(
-                self.spec.shard_numel,
-                dtype=self.compute_dtype,
-                device=self.device,
-            )
-            dist.reduce_scatter_tensor(
-                grad_shard, grad_padded, op=dist.ReduceOp.SUM
-            )
-            self.comm.reduce_scatter_calls += 1
-            self.comm.reduce_scatter_bytes += (
-                grad_padded.numel() * grad_padded.element_size()
-            )
+            return grad_padded.narrow(0, 0, self.spec.shard_numel)
+        grad_shard = torch.empty(
+            self.spec.shard_numel,
+            dtype=self.compute_dtype,
+            device=self.device,
+        )
+        dist.reduce_scatter_tensor(
+            grad_shard, grad_padded, op=dist.ReduceOp.SUM
+        )
+        self.comm.reduce_scatter_calls += 1
+        self.comm.reduce_scatter_bytes += (
+            grad_padded.numel() * grad_padded.element_size()
+        )
+        return grad_shard
 
+    def _apply_adam(self, grad_shard: Tensor) -> None:
         grad_fp32 = grad_shard.to(torch.float32)
         if self.world_size > 1:
             grad_fp32.div_(self.world_size)
@@ -647,6 +749,7 @@ class ZeroOptimizer:
             self.exp_avg, denom, value=-self.lr / bias_correction1
         )
 
+    def _allgather_parameters(self) -> None:
         param_shard = self.master.to(self.compute_dtype)
         if self.world_size == 1:
             full = param_shard
@@ -659,8 +762,17 @@ class ZeroOptimizer:
             dist.all_gather_into_tensor(full, param_shard)
             self.comm.allgather_calls += 1
             self.comm.allgather_bytes += full.numel() * full.element_size()
-
         unflatten_into(self.model, full.narrow(0, 0, self.total_numel))
+
+    def step(self) -> None:
+        self._validate_model()
+        if self.world_size > 1 or (
+            dist.is_available() and dist.is_initialized()
+        ):
+            self._require_group()
+        grad_shard = self._reduce_scatter_gradients()
+        self._apply_adam(grad_shard)
+        self._allgather_parameters()
 
     def state_nbytes(self) -> int:
         return (
@@ -691,10 +803,18 @@ def measure_memory(model: nn.Module, optimizer: ZeroOptimizer) -> MeasuredMemory
     )
 
 
+def _step_record(step: int, loss: float, flat: Tensor) -> StepRecord:
+    return {
+        "step": step,
+        "loss": loss,
+        "param_sum": float(flat.double().sum()),
+    }
+
+
 @dataclass
 class ReferenceRun:
     config: RunConfig
-    records: list[dict[str, Any]]
+    records: list[StepRecord]
     params: Tensor
     elapsed_s: float
 
@@ -711,14 +831,14 @@ def train_reference(config: RunConfig) -> ReferenceRun:
     optimizer = torch.optim.Adam(
         [master],
         lr=config.lr,
-        betas=(0.9, 0.999),
-        eps=1e-8,
+        betas=ADAM_BETAS,
+        eps=ADAM_EPS,
         foreach=False,
     )
 
     history = [flatten_params(model).float().cpu()]
-    records: list[dict[str, Any]] = []
-    local_batch = config.batch_size // config.world_size
+    records: list[StepRecord] = []
+    local_batch = config.local_batch_size
     started = time.perf_counter()
 
     for step in range(config.steps):
@@ -730,11 +850,9 @@ def train_reference(config: RunConfig) -> ReferenceRun:
             step, config.batch_size, x.shape[0], SHUFFLE_SEED
         )
         for rank in range(config.world_size):
-            selected = indices[
-                rank * local_batch : (rank + 1) * local_batch
-            ]
-            xb = x[selected].to(device=device, dtype=compute_dtype)
-            yb = y[selected].to(device=device, dtype=compute_dtype)
+            xb, yb = _select_rank_batch(
+                x, y, indices, rank, local_batch, device, compute_dtype
+            )
             loss = F.mse_loss(model(xb), yb)
             losses.append(float(loss.detach()))
             loss.backward()
@@ -747,11 +865,7 @@ def train_reference(config: RunConfig) -> ReferenceRun:
         flat = flatten_params(model).float().cpu()
         history.append(flat)
         records.append(
-            {
-                "step": step,
-                "loss": sum(losses) / config.world_size,
-                "param_sum": float(flat.double().sum()),
-            }
+            _step_record(step, sum(losses) / config.world_size, flat)
         )
 
     return ReferenceRun(
@@ -770,7 +884,7 @@ def train_reference(config: RunConfig) -> ReferenceRun:
 @dataclass
 class ZeroRun:
     config: RunConfig
-    rank_payloads: list[dict[str, Any]]
+    rank_payloads: list[RankPayload]
     params_by_rank: list[Tensor]
     elapsed_s: float
     train_seconds: float
@@ -785,21 +899,21 @@ class ZeroRun:
             for step in range(self.config.steps)
         ]
 
-    def _first_payload(self) -> dict[str, Any]:
+    def _first_payload(self) -> RankPayload:
         if not self.rank_payloads:
             raise RuntimeError("run has no rank payloads")
         return self.rank_payloads[0]
 
     @property
-    def memory(self) -> dict[str, int]:
+    def memory(self) -> MeasuredMemoryDict:
         return self._first_payload()["memory"]
 
     @property
-    def comm(self) -> dict[str, int]:
+    def comm(self) -> CommStatsDict:
         return self._first_payload()["comm"]
 
     @property
-    def spec(self) -> dict[str, int]:
+    def spec(self) -> ShardSpecDict:
         return self._first_payload()["spec"]
 
 
@@ -814,7 +928,7 @@ class Comparison:
     passed: bool
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_json(path: Path, payload: RankPayload) -> None:
     temporary = path.with_suffix(".json.tmp")
     temporary.write_text(
         json.dumps(payload, indent=2, allow_nan=False) + "\n"
@@ -822,8 +936,61 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def worker(rank: int, payload: dict[str, Any], output_dir: str) -> None:
-    config = RunConfig(**payload)
+def _train_rank(
+    model: nn.Module,
+    optimizer: ZeroOptimizer,
+    x: Tensor,
+    y: Tensor,
+    config: RunConfig,
+    rank: int,
+    device: torch.device,
+) -> tuple[list[StepRecord], list[Tensor], MeasuredMemory, float]:
+    compute_dtype = config.torch_dtype
+    history = [flatten_params(model).float().cpu()]
+    records: list[StepRecord] = []
+    memory: MeasuredMemory | None = None
+    if config.steps == 0:
+        memory = measure_memory(model, optimizer)
+
+    train_started = time.perf_counter()
+    local_batch = config.local_batch_size
+    for step in range(config.steps):
+        optimizer.zero_grad()
+        indices = batch_indices(
+            step, config.batch_size, x.shape[0], SHUFFLE_SEED
+        )
+        xb, yb = _select_rank_batch(
+            x, y, indices, rank, local_batch, device, compute_dtype
+        )
+        loss = F.mse_loss(model(xb), yb)
+        loss.backward()
+        if step == 0:
+            memory = measure_memory(model, optimizer)
+        optimizer.step()
+        flat = flatten_params(model).float().cpu()
+        history.append(flat)
+        records.append(_step_record(step, float(loss.detach()), flat))
+    train_seconds = time.perf_counter() - train_started
+    if memory is None:
+        memory = measure_memory(model, optimizer)
+    return records, history, memory, train_seconds
+
+
+def _write_rank_artifacts(
+    output_dir: Path,
+    rank: int,
+    payload: RankPayload,
+    history: Sequence[Tensor],
+) -> None:
+    _write_json(output_dir / f"rank-{rank}.json", payload)
+    torch.save(
+        {"params": torch.stack(list(history))},
+        output_dir / f"rank-{rank}-params.pt",
+    )
+
+
+def worker(rank: int, config_dict: RunConfigDict, output_dir: str) -> None:
+    config = RunConfig(**config_dict)
     torch.set_num_threads(1)
     torch.manual_seed(config.seed)
 
@@ -848,43 +1015,10 @@ def worker(rank: int, payload: dict[str, Any], output_dir: str) -> None:
         model = make_model(config.seed, config.hidden_dim, compute_dtype).to(device)
         optimizer = ZeroOptimizer(model, config.world_size, rank, config.lr)
         x, y = make_dataset(config.data_seed)
-        local_batch = config.batch_size // config.world_size
-        history = [flatten_params(model).float().cpu()]
-        records: list[dict[str, Any]] = []
-        memory: MeasuredMemory | None = None
-        if config.steps == 0:
-            memory = measure_memory(model, optimizer)
-
-        train_started = time.perf_counter()
-        for step in range(config.steps):
-            optimizer.zero_grad()
-            indices = batch_indices(
-                step, config.batch_size, x.shape[0], SHUFFLE_SEED
-            )
-            selected = indices[
-                rank * local_batch : (rank + 1) * local_batch
-            ]
-            xb = x[selected].to(device=device, dtype=compute_dtype)
-            yb = y[selected].to(device=device, dtype=compute_dtype)
-            loss = F.mse_loss(model(xb), yb)
-            loss.backward()
-            if step == 0:
-                memory = measure_memory(model, optimizer)
-            optimizer.step()
-            flat = flatten_params(model).float().cpu()
-            history.append(flat)
-            records.append(
-                {
-                    "step": step,
-                    "loss": float(loss.detach()),
-                    "param_sum": float(flat.double().sum()),
-                }
-            )
-        train_seconds = time.perf_counter() - train_started
-        if memory is None:
-            memory = measure_memory(model, optimizer)
-
-        result = {
+        records, history, memory, train_seconds = _train_rank(
+            model, optimizer, x, y, config, rank, device
+        )
+        result: RankPayload = {
             "rank": rank,
             "world_size": config.world_size,
             "spec": optimizer.spec.as_dict(),
@@ -895,14 +1029,31 @@ def worker(rank: int, payload: dict[str, Any], output_dir: str) -> None:
             "comm": optimizer.comm.as_dict(),
             "train_seconds": train_seconds,
         }
-        _write_json(output / f"rank-{rank}.json", result)
-        torch.save(
-            {"params": torch.stack(history)},
-            output / f"rank-{rank}-params.pt",
-        )
+        _write_rank_artifacts(output, rank, result, history)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _load_zero_artifacts(
+    output: Path, world_size: int
+) -> tuple[list[RankPayload], list[Tensor]]:
+    payloads: list[RankPayload] = []
+    histories: list[Tensor] = []
+    for rank in range(world_size):
+        payloads.append(
+            cast(
+                RankPayload,
+                json.loads((output / f"rank-{rank}.json").read_text()),
+            )
+        )
+        loaded = torch.load(
+            output / f"rank-{rank}-params.pt",
+            map_location="cpu",
+            weights_only=True,
+        )
+        histories.append(loaded["params"])
+    return payloads, histories
 
 
 def run_zero(config: RunConfig) -> ZeroRun:
@@ -911,24 +1062,14 @@ def run_zero(config: RunConfig) -> ZeroRun:
         started = time.perf_counter()
         mp.spawn(
             worker,
-            args=(asdict(config), str(output)),
+            args=(cast(RunConfigDict, asdict(config)), str(output)),
             nprocs=config.world_size,
             join=True,
         )
         elapsed = time.perf_counter() - started
-
-        payloads: list[dict[str, Any]] = []
-        histories: list[Tensor] = []
-        for rank in range(config.world_size):
-            payloads.append(
-                json.loads((output / f"rank-{rank}.json").read_text())
-            )
-            loaded = torch.load(
-                output / f"rank-{rank}-params.pt",
-                map_location="cpu",
-                weights_only=True,
-            )
-            histories.append(loaded["params"])
+        payloads, histories = _load_zero_artifacts(
+            output, config.world_size
+        )
 
     for rank, payload in enumerate(payloads):
         if payload["rank"] != rank:
@@ -951,13 +1092,30 @@ def run_zero(config: RunConfig) -> ZeroRun:
     )
 
 
-def _finite_max(values: Sequence[float]) -> float:
+def _max_or_inf_on_nonfinite(values: Sequence[float]) -> float:
     if any(not math.isfinite(value) for value in values):
         return math.inf
     return max(values, default=0.0)
 
 
-def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
+def _step_passes(
+    config: RunConfig,
+    loss_delta: float,
+    param_delta: float,
+    replica_equal: bool,
+) -> bool:
+    return (
+        math.isfinite(loss_delta)
+        and loss_delta <= LOSS_TOLERANCE[config.torch_dtype]
+        and math.isfinite(param_delta)
+        and param_delta <= PARAM_TOLERANCE[config.torch_dtype]
+        and replica_equal
+    )
+
+
+def _validate_comparison_inputs(
+    run: ZeroRun, reference: ReferenceRun
+) -> None:
     config = run.config
     if config != reference.config:
         raise ValueError("run and reference configs differ")
@@ -967,7 +1125,10 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
         raise RuntimeError("rank payload count does not match world_size")
     if len(run.params_by_rank) != config.world_size:
         raise RuntimeError("parameter history count does not match world_size")
-    if any(len(payload.get("records", [])) != config.steps for payload in run.rank_payloads):
+    if any(
+        len(payload.get("records", [])) != config.steps
+        for payload in run.rank_payloads
+    ):
         raise RuntimeError("rank record count does not match config steps")
     if reference.params.ndim != 2 or reference.params.shape[0] != config.steps + 1:
         raise RuntimeError("reference parameter history has an invalid shape")
@@ -978,6 +1139,21 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
                 f"rank parameter history shape {tuple(history.shape)} "
                 f"!= reference shape {expected_shape}"
             )
+
+
+def _loss_trend_decreased(losses: Sequence[float], steps: int) -> bool:
+    if not all(math.isfinite(value) for value in losses):
+        return False
+    if steps < 6:
+        return True
+    first = sum(losses[:3]) / 3
+    last = sum(losses[-3:]) / 3
+    return last < first
+
+
+def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
+    _validate_comparison_inputs(run, reference)
+    config = run.config
 
     loss_deltas: list[float] = []
     param_deltas: list[float] = []
@@ -1008,32 +1184,21 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
                 step_param_deltas.append(math.inf)
             else:
                 step_param_deltas.append(float(difference.max().item()))
-        param_deltas.append(_finite_max(step_param_deltas))
+        param_deltas.append(_max_or_inf_on_nonfinite(step_param_deltas))
 
-    finite_losses = all(math.isfinite(value) for value in losses)
-    if not finite_losses:
-        loss_decreased = False
-    elif config.steps < 6:
-        loss_decreased = True
-    else:
-        first = sum(losses[:3]) / 3
-        last = sum(losses[-3:]) / 3
-        loss_decreased = last < first
-
-    max_loss_delta = _finite_max(loss_deltas)
-    max_param_delta = _finite_max(param_deltas)
-    loss_tolerance = LOSS_TOLERANCE[config.torch_dtype]
-    param_tolerance = PARAM_TOLERANCE[config.torch_dtype]
+    loss_decreased = _loss_trend_decreased(losses, config.steps)
+    max_loss_delta = _max_or_inf_on_nonfinite(loss_deltas)
+    max_param_delta = _max_or_inf_on_nonfinite(param_deltas)
     passed = (
         all(
-            math.isfinite(delta) and delta <= loss_tolerance
-            for delta in loss_deltas
+            _step_passes(
+                config,
+                loss_deltas[step],
+                param_deltas[step],
+                replica_equal[step],
+            )
+            for step in range(config.steps)
         )
-        and all(
-            math.isfinite(delta) and delta <= param_tolerance
-            for delta in param_deltas
-        )
-        and all(replica_equal)
         and loss_decreased
     )
     return Comparison(
@@ -1053,8 +1218,7 @@ def compare_runs(run: ZeroRun, reference: ReferenceRun) -> Comparison:
 
 
 def shard_ranges(run: ZeroRun) -> list[tuple[int, int]]:
-    if not run.rank_payloads:
-        raise RuntimeError("run has no rank payloads")
+    run._first_payload()
     return [
         (payload["spec"]["start"], payload["spec"]["end"])
         for payload in run.rank_payloads
@@ -1086,17 +1250,14 @@ def print_measured_memory(config: RunConfig, run: ZeroRun) -> None:
     spec = run.spec
     total = spec["total_numel"]
     shard = spec["shard_numel"]
-    param_bytes = 2 if config.dtype == "bf16" else 4
-    master_bytes = 0 if config.dtype == "fp32" else 4
     ddp = memory_budget(
         total,
         config.world_size,
         0,
-        param_bytes=param_bytes,
-        master_bytes=master_bytes,
+        param_bytes=config.param_bytes,
+        master_bytes=config.master_bytes,
     )
-    zero_master = 4 * shard
-    zero_moments = 8 * shard
+    zero_master, zero_moments = adam_state_layout(shard)
     zero_total = memory["total_bytes"]
     savings = 1.0 - zero_total / ddp.total_bytes if ddp.total_bytes else 0.0
 
@@ -1110,7 +1271,7 @@ def print_measured_memory(config: RunConfig, run: ZeroRun) -> None:
     print(f"{'moment2 fp32':<14} {ddp.moments_bytes // 2:>12,} {zero_moments // 2:>12,}")
     print(f"{'total':<14} {ddp.total_bytes:>12,} {zero_total:>12,}")
     print(f"measured optimizer state: {memory['optimizer_bytes']:,} bytes "
-          f"(expected {12 * shard:,})")
+          f"(expected {zero_master + zero_moments:,})")
     print(f"total saving vs DDP: {savings * 100:.1f}%")
     if config.dtype == "fp32":
         print("fp32 note: the implementation keeps an explicit master shard.")
@@ -1120,7 +1281,7 @@ def print_measured_memory(config: RunConfig, run: ZeroRun) -> None:
 def print_comm_table(config: RunConfig, run: ZeroRun) -> None:
     total = run.spec["total_numel"]
     padded = run.spec["padded_numel"]
-    param_bytes = 2 if config.dtype == "bf16" else 4
+    param_bytes = config.param_bytes
     if config.world_size == 1:
         print("communication: no collectives (world_size=1)")
         print()
@@ -1166,17 +1327,10 @@ def run_demo(config: RunConfig) -> int:
         f"torch={torch.__version__} python={platform.python_version()} "
         f"cpus={os.cpu_count()} platform={platform.platform()}"
     )
-    total = (
-        INPUT_DIM * config.hidden_dim
-        + config.hidden_dim
-        + config.hidden_dim * config.hidden_dim
-        + config.hidden_dim
-        + config.hidden_dim
-        + 1
-    )
-    preview = shard_spec(total, config.world_size, 0)
+    num_params = model_num_params(config.hidden_dim)
+    preview = shard_spec(num_params, config.world_size, 0)
     print(
-        f"model=ThreeLayerMLP params={total} dtype={config.dtype} "
+        f"model=ThreeLayerMLP params={num_params} dtype={config.dtype} "
         f"world_size={config.world_size} steps={config.steps} "
         f"shard_numel={preview.shard_numel} padded={preview.padded_numel}"
     )
@@ -1185,8 +1339,6 @@ def run_demo(config: RunConfig) -> int:
     run = run_zero(config)
     comparison = compare_runs(run, reference)
     losses = run.mean_losses
-    loss_tolerance = LOSS_TOLERANCE[config.torch_dtype]
-    param_tolerance = PARAM_TOLERANCE[config.torch_dtype]
 
     print()
     print(
@@ -1200,10 +1352,11 @@ def run_demo(config: RunConfig) -> int:
         ref_sum = reference.records[step]["param_sum"]
         max_dw = comparison.param_deltas[step]
         replica = comparison.replica_equal[step]
-        ok = (
-            comparison.loss_deltas[step] <= loss_tolerance
-            and max_dw <= param_tolerance
-            and replica
+        ok = _step_passes(
+            config,
+            comparison.loss_deltas[step],
+            max_dw,
+            replica,
         )
         print(
             f"{step:>4} {losses[step]:>10.6f} "
@@ -1255,11 +1408,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--data-seed", type=int, default=DATA_SEED)
-    parser.add_argument("--dtype", choices=("bf16", "fp32"), default="bf16")
+    parser.add_argument("--dtype", choices=DTYPES, default="bf16")
     parser.add_argument(
-        "--backend", choices=("gloo", "nccl"), default="gloo"
+        "--backend", choices=BACKENDS, default="gloo"
     )
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=DEVICES, default="cpu")
     return parser
 
 

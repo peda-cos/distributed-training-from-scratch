@@ -19,9 +19,10 @@ import time
 import traceback
 import warnings
 from collections import deque
+from contextlib import suppress
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, Sequence
+from typing import Any, Callable, Literal, Sequence, TypedDict, cast
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
 
@@ -81,6 +82,29 @@ class MeshStats:
     messages_recv: int = 0
     rounds: int = 0
     targets: set[tuple[int, int]] = field(default_factory=set)
+
+
+class _MeshWorkerSuccess(TypedDict):
+    rank: int
+    ok: Literal[True]
+    output: bytes
+    stats: MeshStats
+
+
+class _GlooWorkerSuccess(TypedDict):
+    rank: int
+    ok: Literal[True]
+    output: bytes
+
+
+class _WorkerFailure(TypedDict):
+    rank: int
+    ok: Literal[False]
+    error: str
+
+
+_MeshWorkerResult = _MeshWorkerSuccess | _WorkerFailure
+_GlooWorkerResult = _GlooWorkerSuccess | _WorkerFailure
 
 
 class Mesh:
@@ -149,7 +173,7 @@ class Mesh:
         while True:
             buffered = self._pending[src]
             if buffered:
-                return self._accept(buffered.popleft(), src, tag)
+                return self._decode_matching(buffered.popleft(), src, tag)
 
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -179,9 +203,9 @@ class Mesh:
             if msg_src != src:
                 self._pending[msg_src].append(message)
                 continue
-            return self._accept(message, src, tag)
+            return self._decode_matching(message, src, tag)
 
-    def _accept(self, message: Message, src: int, tag: str | None) -> Tensor:
+    def _decode_matching(self, message: Message, src: int, tag: str | None) -> Tensor:
         msg_src, msg_tag, msg_blob = message
         if msg_src != src:
             raise ProtocolError(
@@ -226,14 +250,18 @@ def _validate_timeout(value: object, name: str) -> float:
 
 
 def _validate_world(rank: int, world_size: int) -> None:
-    if isinstance(world_size, bool) or not isinstance(world_size, int):
-        raise TypeError("world_size must be an int")
-    if world_size < 1:
-        raise ValueError("world_size must be at least 1")
+    _validate_world_size(world_size)
     if isinstance(rank, bool) or not isinstance(rank, int):
         raise TypeError("rank must be an int")
     if not 0 <= rank < world_size:
         raise ValueError(f"rank must be in [0, {world_size}), got {rank}")
+
+
+def _validate_world_size(world_size: int) -> None:
+    if isinstance(world_size, bool) or not isinstance(world_size, int):
+        raise TypeError("world_size must be an int")
+    if world_size < 1:
+        raise ValueError("world_size must be at least 1")
 
 
 def _validate_tensor(tensor: Tensor, name: str = "tensor") -> None:
@@ -304,7 +332,28 @@ def _reduce_scatter_steps(
         mesh.stats.rounds += 1
 
 
-def _allgather_steps(
+def _ring_exchange(
+    mesh: Mesh,
+    rank: int,
+    world_size: int,
+    step: int,
+    send_index: int,
+    recv_index: int,
+    payload: Tensor,
+    tag_prefix: str,
+) -> Tensor:
+    mesh.send(
+        (rank + 1) % world_size,
+        payload,
+        tag=f"{tag_prefix}:{step}:{send_index}",
+    )
+    return mesh.recv(
+        (rank - 1) % world_size,
+        tag=f"{tag_prefix}:{step}:{recv_index}",
+    )
+
+
+def _ring_allgather_chunks(
     mesh: Mesh,
     rank: int,
     world_size: int,
@@ -314,19 +363,21 @@ def _allgather_steps(
 ) -> None:
     if world_size == 1:
         return
-    nxt = (rank + 1) % world_size
-    prev = (rank - 1) % world_size
     for step in range(world_size - 1):
         send_i = (rank - step) % world_size
         recv_i = (rank - step - 1) % world_size
         send_lo, send_hi = bounds[send_i], bounds[send_i + 1]
         recv_lo, recv_hi = bounds[recv_i], bounds[recv_i + 1]
-        mesh.send(
-            nxt,
+        got = _ring_exchange(
+            mesh,
+            rank,
+            world_size,
+            step,
+            send_i,
+            recv_i,
             buf[send_lo:send_hi].clone(),
-            tag=f"{tag_prefix}:{step}:{send_i}",
+            tag_prefix,
         )
-        got = mesh.recv(prev, tag=f"{tag_prefix}:{step}:{recv_i}")
         if got.shape != buf[recv_lo:recv_hi].shape:
             raise ProtocolError(
                 f"rank {rank} got chunk {tuple(got.shape)}, "
@@ -343,7 +394,7 @@ def ring_allreduce(mesh: Mesh, rank: int, world_size: int, tensor: Tensor) -> Te
     buf = tensor.clone()
     bounds = _chunk_bounds(tensor.numel(), world_size)
     _reduce_scatter_steps(mesh, rank, world_size, buf, bounds, "ar-rs")
-    _allgather_steps(mesh, rank, world_size, buf, bounds, "ar-ag")
+    _ring_allgather_chunks(mesh, rank, world_size, buf, bounds, "ar-ag")
     return buf
 
 
@@ -363,16 +414,15 @@ def allgather(mesh: Mesh, rank: int, world_size: int, tensor: Tensor) -> Tensor:
     _validate_tensor(tensor)
     shards: list[Tensor | None] = [None] * world_size
     shards[rank] = tensor
-    nxt = (rank + 1) % world_size
-    prev = (rank - 1) % world_size
     for step in range(world_size - 1):
         send_i = (rank - step) % world_size
         recv_i = (rank - step - 1) % world_size
         shard = shards[send_i]
         if shard is None:
             raise ProtocolError(f"rank {rank} has no shard {send_i} to send")
-        mesh.send(nxt, shard, tag=f"ag:{step}:{send_i}")
-        shards[recv_i] = mesh.recv(prev, tag=f"ag:{step}:{recv_i}")
+        shards[recv_i] = _ring_exchange(
+            mesh, rank, world_size, step, send_i, recv_i, shard, "ag"
+        )
         mesh.stats.rounds += 1
     if any(shard is None for shard in shards):
         raise ProtocolError(f"rank {rank} finished allgather with a missing shard")
@@ -409,7 +459,7 @@ def broadcast(
     return out
 
 
-_OP_FUNCS = {
+_OP_FUNCS: dict[str, Callable[[Mesh, int, int, Tensor], Tensor]] = {
     "allreduce": ring_allreduce,
     "broadcast": broadcast,
     "allgather": allgather,
@@ -428,15 +478,19 @@ def _validate_inputs(inputs: Sequence[Tensor], world_size: int) -> None:
         _validate_tensor(tensor, f"inputs[{index}]")
 
 
-def _put_result(result_q: Any, payload: dict[str, Any]) -> None:
+def _close_result_queue(result_q: Any) -> None:
+    with suppress(OSError, ValueError):
+        result_q.close()
+        result_q.join_thread()
+
+
+def _publish_result(
+    result_q: Any, payload: _MeshWorkerResult | _GlooWorkerResult
+) -> None:
     try:
         result_q.put(payload)
     finally:
-        try:
-            result_q.close()
-            result_q.join_thread()
-        except (OSError, ValueError):
-            pass
+        _close_result_queue(result_q)
 
 
 def _collective_worker(
@@ -459,7 +513,7 @@ def _collective_worker(
             output = broadcast(mesh, rank, world_size, tensor, src=src)
         else:
             output = _OP_FUNCS[op](mesh, rank, world_size, tensor)
-        payload: dict[str, Any] = {
+        payload: _MeshWorkerResult = {
             "rank": rank,
             "ok": True,
             "output": _encode_tensor(output),
@@ -467,7 +521,7 @@ def _collective_worker(
         }
     except BaseException:
         payload = {"rank": rank, "ok": False, "error": traceback.format_exc()}
-    _put_result(result_q, payload)
+    _publish_result(result_q, payload)
 
 
 def _terminate_processes(processes: Sequence[Any]) -> None:
@@ -489,19 +543,13 @@ def _terminate_processes(processes: Sequence[Any]) -> None:
 def _dispose_queues(queues: Sequence[Any], *, abort: bool) -> None:
     for q in queues:
         if abort:
-            try:
+            with suppress(OSError, ValueError):
                 q.cancel_join_thread()
-            except (OSError, ValueError):
-                pass
-        try:
+        with suppress(OSError, ValueError):
             q.close()
-        except (OSError, ValueError):
-            pass
         if not abort:
-            try:
+            with suppress(OSError, ValueError):
                 q.join_thread()
-            except (OSError, ValueError):
-                pass
 
 
 def _wait_result(
@@ -509,7 +557,7 @@ def _wait_result(
     processes: Sequence[Any],
     deadline: float,
     op: str,
-) -> Any | None:
+) -> _MeshWorkerResult | _GlooWorkerResult | None:
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -542,15 +590,35 @@ def _join_processes(processes: Sequence[Any], deadline: float) -> None:
         alive[0].join(timeout=min(0.05, remaining))
 
 
+def _verify_process_exit(
+    processes: Sequence[Any], deadline: float, label: str
+) -> None:
+    _join_processes(processes, deadline)
+    alive = [process for process in processes if process.is_alive()]
+    if alive:
+        raise RuntimeError(
+            f"{label} ranks did not exit: "
+            f"{[process.name for process in alive]}"
+        )
+    failed = [
+        (process.name, process.exitcode)
+        for process in processes
+        if process.exitcode != 0
+    ]
+    if failed:
+        raise RuntimeError(f"{label} workers exited with errors: {failed}")
+
+
 def _collect_mesh_results(
     result_q: Any,
     world_size: int,
     deadline: float,
     op: str,
     processes: Sequence[Any],
-) -> dict[int, dict[str, Any]]:
-    results: dict[int, dict[str, Any]] = {}
-    while len(results) < world_size:
+) -> tuple[dict[int, Tensor], dict[int, MeshStats]]:
+    outputs: dict[int, Tensor] = {}
+    stats: dict[int, MeshStats] = {}
+    while len(outputs) < world_size:
         payload = _wait_result(result_q, processes, deadline, op)
         if payload is None:
             raise CommTimeout(
@@ -558,12 +626,15 @@ def _collect_mesh_results(
                 rank=-1,
                 src=-1,
             )
-        rank = payload["rank"]
         if not payload["ok"]:
-            raise RuntimeError(f"rank {rank} failed:\n{payload['error']}")
-        payload["output"] = _decode_tensor(payload["output"])
-        results[rank] = payload
-    return results
+            raise RuntimeError(
+                f"rank {payload['rank']} failed:\n{payload['error']}"
+            )
+        mesh_payload = cast(_MeshWorkerSuccess, payload)
+        rank = mesh_payload["rank"]
+        outputs[rank] = _decode_tensor(mesh_payload["output"])
+        stats[rank] = mesh_payload["stats"]
+    return outputs, stats
 
 
 def run_collective(
@@ -578,7 +649,7 @@ def run_collective(
     """Run one collective on a freshly spawned queue mesh."""
     if op not in _OP_FUNCS:
         raise ValueError(f"unknown collective {op!r}")
-    _validate_world(0, world_size)
+    _validate_world_size(world_size)
     _validate_inputs(inputs, world_size)
     if op == "broadcast":
         _validate_src(src, world_size)
@@ -617,23 +688,10 @@ def run_collective(
     try:
         for process in processes:
             process.start()
-        results = _collect_mesh_results(
+        outputs, stats = _collect_mesh_results(
             result_q, world_size, deadline, op, processes
         )
-        _join_processes(processes, deadline)
-        alive = [process for process in processes if process.is_alive()]
-        if alive:
-            raise RuntimeError(
-                f"{op} ranks did not exit: "
-                f"{[process.name for process in alive]}"
-            )
-        failed = [
-            (process.name, process.exitcode)
-            for process in processes
-            if process.exitcode != 0
-        ]
-        if failed:
-            raise RuntimeError(f"{op} workers exited with errors: {failed}")
+        _verify_process_exit(processes, deadline, op)
     except BaseException:
         try:
             _terminate_processes(processes)
@@ -643,8 +701,8 @@ def run_collective(
     else:
         _dispose_queues(all_queues, abort=False)
         return RunResult(
-            outputs=[results[rank]["output"] for rank in range(world_size)],
-            stats=[results[rank]["stats"] for rank in range(world_size)],
+            outputs=[outputs[rank] for rank in range(world_size)],
+            stats=[stats[rank] for rank in range(world_size)],
             elapsed_s=time.monotonic() - started_at,
         )
 
@@ -688,16 +746,18 @@ def _gloo_worker(
             dist.reduce_scatter_tensor(output, payload)
         else:
             raise ValueError(f"unknown gloo collective {op!r}")
-        result = {"rank": rank, "ok": True, "output": _encode_tensor(output)}
+        result: _GlooWorkerResult = {
+            "rank": rank,
+            "ok": True,
+            "output": _encode_tensor(output),
+        }
     except BaseException:
         result = {"rank": rank, "ok": False, "error": traceback.format_exc()}
     finally:
         if initialized:
-            try:
+            with suppress(BaseException):
                 dist.destroy_process_group()
-            except BaseException:
-                pass
-    _put_result(result_q, result)
+    _publish_result(result_q, result)
 
 
 def _normalise_gloo_inputs(
@@ -733,12 +793,10 @@ def _gloo_reference(
     """Run the same collective through torch.distributed with gloo."""
     if op not in _OP_FUNCS:
         raise ValueError(f"unknown collective {op!r}")
-    _validate_world(0, world_size)
+    _validate_world_size(world_size)
     if op == "broadcast":
         _validate_src(src, world_size)
     payloads = _normalise_gloo_inputs(op, world_size, tensor)
-    if op == "reduce_scatter" and payloads[0].numel() % world_size != 0:
-        raise ValueError("reduce_scatter input must be divisible by world_size")
 
     ctx = mp.get_context("spawn")
     result_q = ctx.Queue()
@@ -766,19 +824,7 @@ def _gloo_reference(
                     f"gloo rank {payload['rank']} failed:\n{payload['error']}"
                 )
             results[payload["rank"]] = _decode_tensor(payload["output"])
-        _join_processes(processes, deadline)
-        alive = [process for process in processes if process.is_alive()]
-        if alive:
-            raise RuntimeError(
-                f"gloo ranks did not exit: {[p.name for p in alive]}"
-            )
-        failed = [
-            (process.name, process.exitcode)
-            for process in processes
-            if process.exitcode != 0
-        ]
-        if failed:
-            raise RuntimeError(f"gloo workers exited with errors: {failed}")
+        _verify_process_exit(processes, deadline, "gloo")
     except BaseException:
         try:
             _terminate_processes(processes)
@@ -836,6 +882,49 @@ def _verification_row(
     return row, ok, mesh_result
 
 
+def _make_demo_inputs(
+    total: int, world_size: int, gen: torch.Generator
+) -> tuple[list[Tensor], list[Tensor], list[Tensor], list[Tensor]]:
+    float_inputs = [
+        torch.randn(total, generator=gen) + rank for rank in range(world_size)
+    ]
+    int_inputs = [
+        torch.arange(total, dtype=torch.int64) + rank
+        for rank in range(world_size)
+    ]
+    shard_len = total // world_size
+    shard_inputs = [
+        torch.arange(shard_len, dtype=torch.int64) + rank * shard_len
+        for rank in range(world_size)
+    ]
+    broadcast_inputs = [
+        torch.full((total,), rank, dtype=torch.int64)
+        for rank in range(world_size)
+    ]
+    return float_inputs, int_inputs, shard_inputs, broadcast_inputs
+
+
+def _allreduce_accounting_result(
+    scale_world: int, scale_total: int, result: RunResult
+) -> tuple[int, int, int, bool]:
+    per_rank = {stat.bytes_sent for stat in result.stats}
+    t_bytes = scale_total * 4
+    formula = 2 * t_bytes * (scale_world - 1) // scale_world
+    steps = result.stats[0].rounds
+    ok = per_rank == {formula} and steps == 2 * (scale_world - 1)
+    measured = next(iter(per_rank)) if len(per_rank) == 1 else -1
+    return t_bytes, measured, formula, ok
+
+
+def _broadcast_wire_result(
+    result: RunResult, total: int, world_size: int
+) -> tuple[int, int, bool]:
+    wire = sum(stat.bytes_sent for stat in result.stats)
+    expected_wire = total * 8 * (world_size - 1)
+    rounds = result.stats[0].rounds
+    return wire, expected_wire, wire == expected_wire and rounds == 2
+
+
 def main() -> int:
     torch.manual_seed(0)
     world_size = 4
@@ -854,22 +943,9 @@ def main() -> int:
     )
     print("-" * 65)
 
-    float_inputs = [
-        torch.randn(total, generator=gen) + rank for rank in range(world_size)
-    ]
-    int_inputs = [
-        torch.arange(total, dtype=torch.int64) + rank
-        for rank in range(world_size)
-    ]
-    shard_len = total // world_size
-    shard_inputs = [
-        torch.arange(shard_len, dtype=torch.int64) + rank * shard_len
-        for rank in range(world_size)
-    ]
-    broadcast_inputs = [
-        torch.full((total,), rank, dtype=torch.int64)
-        for rank in range(world_size)
-    ]
+    float_inputs, int_inputs, shard_inputs, broadcast_inputs = _make_demo_inputs(
+        total, world_size, gen
+    )
 
     all_ok = True
     broadcast_result: RunResult | None = None
@@ -903,16 +979,11 @@ def main() -> int:
         result = run_collective(
             "allreduce", scale_world, scale_inputs, timeout_s=180.0
         )
-        per_rank = {stat.bytes_sent for stat in result.stats}
-        t_bytes = scale_total * 4
-        formula = 2 * t_bytes * (scale_world - 1) // scale_world
-        steps = result.stats[0].rounds
-        ok = (
-            per_rank == {formula}
-            and steps == 2 * (scale_world - 1)
+        t_bytes, measured, formula, ok = _allreduce_accounting_result(
+            scale_world, scale_total, result
         )
+        steps = result.stats[0].rounds
         all_ok = all_ok and ok
-        measured = next(iter(per_rank)) if len(per_rank) == 1 else -1
         print(
             f"{scale_world:>2}  {t_bytes:>9,}  {measured:>14,}  "
             f"{formula:>9,}  {measured / t_bytes:>8.3f}  {steps:>5}  "
@@ -920,10 +991,10 @@ def main() -> int:
         )
 
     if broadcast_result is not None:
-        wire = sum(stat.bytes_sent for stat in broadcast_result.stats)
-        expected_wire = total * 8 * (world_size - 1)
+        wire, expected_wire, ok = _broadcast_wire_result(
+            broadcast_result, total, world_size
+        )
         rounds = broadcast_result.stats[0].rounds
-        ok = wire == expected_wire and rounds == 2
         all_ok = all_ok and ok
         print()
         print(

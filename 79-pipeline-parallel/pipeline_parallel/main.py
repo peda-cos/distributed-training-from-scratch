@@ -10,25 +10,13 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
-from types import ModuleType
 
 _SOURCE = Path(__file__).resolve().parents[1] / "code" / "main.py"
 
-
-def _load_impl() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(__name__, _SOURCE)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load implementation from {_SOURCE}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
-
-
-_impl = _load_impl()
-globals().update(
-    {
-        name: value
-        for name, value in vars(_impl).items()
-        if not name.startswith("__")
-    }
-)
+spec = importlib.util.spec_from_file_location(__name__, _SOURCE)
+if spec is None or spec.loader is None:
+    raise ImportError(f"cannot load implementation from {_SOURCE}")
+code = spec.loader.get_code(__name__)
+if code is None:
+    raise ImportError(f"cannot load implementation from {_SOURCE}")
+exec(code, globals())

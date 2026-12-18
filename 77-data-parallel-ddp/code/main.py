@@ -28,7 +28,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import timedelta
 from pathlib import Path
-from typing import Any, Generator, Sequence
+from typing import Any, Callable, Generator, Literal, Sequence, TypedDict, cast
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
 
@@ -50,6 +50,13 @@ DEFAULT_SEED = 7
 DATA_SEED = 2026
 SHUFFLE_SEED = 99
 MIB = 1024 * 1024
+
+SyncMode = Literal["bucketed", "naive"]
+DTypeName = Literal["float64", "float32"]
+BackendName = Literal["gloo", "nccl"]
+SYNC_MODES: tuple[SyncMode, SyncMode] = ("bucketed", "naive")
+DTYPES: tuple[DTypeName, DTypeName] = ("float64", "float32")
+BACKENDS: tuple[BackendName, BackendName] = ("gloo", "nccl")
 
 
 # ---------------------------------------------------------------------------
@@ -154,7 +161,7 @@ def state_hash(module: nn.Module) -> str:
     return digest.hexdigest()
 
 
-def state_checksum(module: nn.Module) -> float:
+def parameter_sum(module: nn.Module) -> float:
     return math.fsum(
         float(parameter.detach().double().sum().item())
         for parameter in module.parameters()
@@ -207,13 +214,13 @@ class RunConfig:
     data_seed: int = DATA_SEED
     shuffle_seed: int = SHUFFLE_SEED
     bucket_cap_mb: float = 25.0
-    sync_mode: str = "bucketed"
+    sync_mode: SyncMode = "bucketed"
     find_unused_parameters: bool = False
     no_sync_microbatches: int = 1
     use_hidden: bool = True
     init_jitter: bool = False
-    dtype: str = "float64"
-    backend: str = "gloo"
+    dtype: DTypeName = "float64"
+    backend: BackendName = "gloo"
     device: str = "cpu"
 
     def __post_init__(self) -> None:
@@ -227,9 +234,9 @@ class RunConfig:
             raise ValueError("hidden_dim must be positive")
         _finite_positive(self.lr, "lr")
         _finite_positive(self.bucket_cap_mb, "bucket_cap_mb")
-        if self.sync_mode not in {"bucketed", "naive"}:
+        if self.sync_mode not in SYNC_MODES:
             raise ValueError("sync_mode must be 'bucketed' or 'naive'")
-        if self.backend not in {"gloo", "nccl"}:
+        if self.backend not in BACKENDS:
             raise ValueError("backend must be 'gloo' or 'nccl'")
         if self.no_sync_microbatches < 1:
             raise ValueError("no_sync_microbatches must be at least 1")
@@ -239,12 +246,16 @@ class RunConfig:
                 "batch_size must be divisible by "
                 f"world_size * no_sync_microbatches ({divisor})"
             )
-        if self.dtype not in {"float64", "float32"}:
+        if self.dtype not in DTYPES:
             raise ValueError("dtype must be 'float64' or 'float32'")
 
     @property
     def torch_dtype(self) -> torch.dtype:
         return torch.float64 if self.dtype == "float64" else torch.float32
+
+    @property
+    def tolerance(self) -> float:
+        return 1e-12 if self.dtype == "float64" else 1e-6
 
 
 @dataclass
@@ -253,8 +264,60 @@ class SyncStats:
     allreduce_calls: int = 0
     allreduce_bytes: int = 0
     buckets_launched: int = 0
+    # Async bucket allreduce launches; not a measured overlap duration.
     overlapped_buckets: int = 0
     sync_seconds: float = 0.0
+
+
+class StepRecord(TypedDict):
+    step: int
+    loss: float
+    checksum: float
+    hash: str
+
+
+class SyncStatsDict(TypedDict):
+    broadcast_bytes: int
+    allreduce_calls: int
+    allreduce_bytes: int
+    buckets_launched: int
+    overlapped_buckets: int
+    sync_seconds: float
+
+
+class RunConfigDict(TypedDict):
+    world_size: int
+    steps: int
+    batch_size: int
+    hidden_dim: int
+    lr: float
+    seed: int
+    data_seed: int
+    shuffle_seed: int
+    bucket_cap_mb: float
+    sync_mode: SyncMode
+    find_unused_parameters: bool
+    no_sync_microbatches: int
+    use_hidden: bool
+    init_jitter: bool
+    dtype: DTypeName
+    backend: BackendName
+    device: str
+
+
+class RankPayload(TypedDict):
+    rank: int
+    world_size: int
+    config: RunConfigDict
+    pre_broadcast_hash: str
+    post_broadcast_hash: str
+    records: list[StepRecord]
+    none_grad_names: list[str]
+    stats: SyncStatsDict
+    bucket_count: int
+    param_count: int
+    param_bytes: int
+    train_seconds: float
 
 
 @dataclass
@@ -264,8 +327,7 @@ class _Bucket:
     flat: Tensor
     ready: int = 0
     launched: bool = False
-    handle: Any = None
-    reduce_started: float | None = None
+    handle: dist.Work | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -308,6 +370,16 @@ def plan_buckets(
     return buckets
 
 
+def _grad_presence_mask(
+    parameters: Sequence[nn.Parameter], device: torch.device
+) -> Tensor:
+    return torch.tensor(
+        [1 if parameter.grad is not None else 0 for parameter in parameters],
+        dtype=torch.int32,
+        device=device,
+    )
+
+
 # ---------------------------------------------------------------------------
 # The DDP-shaped wrapper
 # ---------------------------------------------------------------------------
@@ -330,13 +402,13 @@ class DistributedDataParallel(nn.Module):
         world_size: int,
         *,
         bucket_cap_mb: float = 25.0,
-        sync_mode: str = "bucketed",
+        sync_mode: SyncMode = "bucketed",
         find_unused_parameters: bool = False,
     ) -> None:
         super().__init__()
         if world_size < 1:
             raise ValueError("world_size must be at least 1")
-        if sync_mode not in {"bucketed", "naive"}:
+        if sync_mode not in SYNC_MODES:
             raise ValueError("sync_mode must be 'bucketed' or 'naive'")
         if bucket_cap_mb <= 0:
             raise ValueError("bucket_cap_mb must be positive")
@@ -442,7 +514,7 @@ class DistributedDataParallel(nn.Module):
 
     # -- backward hooks ----------------------------------------------------
 
-    def _make_hook(self) -> Any:
+    def _make_hook(self) -> Callable[[Tensor], None]:
         def hook(param: Tensor) -> None:
             if self._sync_disabled:
                 return
@@ -477,15 +549,10 @@ class DistributedDataParallel(nn.Module):
 
     def _launch(self, bucket: _Bucket) -> None:
         bucket.launched = True
-        bucket.reduce_started = time.perf_counter()
         self.stats.buckets_launched += 1
         if self.world_size > 1:
-            bucket.handle = dist.all_reduce(
+            bucket.handle = self._all_reduce(
                 bucket.flat, op=dist.ReduceOp.SUM, async_op=True
-            )
-            self.stats.allreduce_calls += 1
-            self.stats.allreduce_bytes += (
-                bucket.flat.numel() * bucket.flat.element_size()
             )
             self.stats.overlapped_buckets += 1
 
@@ -501,8 +568,42 @@ class DistributedDataParallel(nn.Module):
             bucket.ready = 0
             bucket.launched = False
             bucket.handle = None
-            bucket.reduce_started = None
         self._next_bucket = 0
+
+    def _all_reduce(
+        self,
+        tensor: Tensor,
+        *,
+        op: dist.ReduceOp,
+        async_op: bool,
+    ) -> dist.Work | None:
+        work = dist.all_reduce(tensor, op=op, async_op=async_op)
+        self.stats.allreduce_calls += 1
+        self.stats.allreduce_bytes += tensor.numel() * tensor.element_size()
+        return work
+
+    @property
+    def bucket_count(self) -> int:
+        return len(self.buckets)
+
+    @property
+    def trainable_param_count(self) -> int:
+        return sum(
+            1
+            for parameter in self.module.parameters()
+            if parameter.requires_grad
+        )
+
+    @property
+    def trainable_param_bytes(self) -> int:
+        return sum(
+            parameter.numel() * parameter.element_size()
+            for parameter in self.module.parameters()
+            if parameter.requires_grad
+        )
+
+    def missing_grad_names(self) -> list[str]:
+        return _missing_grad_params(self.module)
 
     def sync_grads(self) -> None:
         """Wait for gradient reductions and install mean gradients.
@@ -536,62 +637,50 @@ class DistributedDataParallel(nn.Module):
 
     def _sync_naive(self) -> None:
         if self.find_unused_parameters:
-            parameters = [
-                parameter
-                for parameter in self.module.parameters()
-                if parameter.requires_grad
-            ]
-            if not parameters:
-                self._reset_buckets()
-                return
-            local_used = torch.tensor(
-                [1 if parameter.grad is not None else 0 for parameter in parameters],
-                dtype=torch.int32,
-                device=parameters[0].device,
-            )
-            if self.world_size > 1:
-                dist.all_reduce(local_used, op=dist.ReduceOp.MAX, async_op=False)
-                self.stats.allreduce_calls += 1
-                self.stats.allreduce_bytes += (
-                    local_used.numel() * local_used.element_size()
-                )
-            for index, parameter in enumerate(parameters):
-                if not bool(local_used[index].item()):
-                    continue
-                if parameter.grad is None:
-                    reduced = torch.zeros_like(parameter)
-                    if self.world_size > 1:
-                        dist.all_reduce(
-                            reduced, op=dist.ReduceOp.SUM, async_op=False
-                        )
-                        self.stats.allreduce_calls += 1
-                        self.stats.allreduce_bytes += (
-                            reduced.numel() * reduced.element_size()
-                        )
-                    reduced.div_(self.world_size)
-                    parameter.grad = reduced
-                    continue
-                if self.world_size > 1:
-                    dist.all_reduce(
-                        parameter.grad, op=dist.ReduceOp.SUM, async_op=False
-                    )
-                    self.stats.allreduce_calls += 1
-                    self.stats.allreduce_bytes += (
-                        parameter.grad.numel() * parameter.grad.element_size()
-                    )
-                parameter.grad.div_(self.world_size)
+            self._sync_naive_with_unused_mask()
+        else:
+            self._sync_naive_allreduce()
+
+    def _sync_naive_with_unused_mask(self) -> None:
+        parameters = [
+            parameter
+            for parameter in self.module.parameters()
+            if parameter.requires_grad
+        ]
+        if not parameters:
             self._reset_buckets()
             return
+        local_used = _grad_presence_mask(parameters, parameters[0].device)
+        if self.world_size > 1:
+            self._all_reduce(
+                local_used, op=dist.ReduceOp.MAX, async_op=False
+            )
+        for index, parameter in enumerate(parameters):
+            if not bool(local_used[index].item()):
+                continue
+            if parameter.grad is None:
+                reduced = torch.zeros_like(parameter)
+                if self.world_size > 1:
+                    self._all_reduce(
+                        reduced, op=dist.ReduceOp.SUM, async_op=False
+                    )
+                reduced.div_(self.world_size)
+                parameter.grad = reduced
+                continue
+            if self.world_size > 1:
+                self._all_reduce(
+                    parameter.grad, op=dist.ReduceOp.SUM, async_op=False
+                )
+            parameter.grad.div_(self.world_size)
+        self._reset_buckets()
+
+    def _sync_naive_allreduce(self) -> None:
         for parameter in self.module.parameters():
             if not parameter.requires_grad or parameter.grad is None:
                 continue
             if self.world_size > 1:
-                dist.all_reduce(
+                self._all_reduce(
                     parameter.grad, op=dist.ReduceOp.SUM, async_op=False
-                )
-                self.stats.allreduce_calls += 1
-                self.stats.allreduce_bytes += (
-                    parameter.grad.numel() * parameter.grad.element_size()
                 )
             parameter.grad.div_(self.world_size)
         self._reset_buckets()
@@ -617,21 +706,10 @@ class DistributedDataParallel(nn.Module):
 
     def _sync_find_unused(self) -> None:
         for bucket in self.buckets:
-            local_used = torch.tensor(
-                [
-                    1 if parameter.grad is not None else 0
-                    for parameter in bucket.params
-                ],
-                dtype=torch.int32,
-                device=bucket.flat.device,
-            )
+            local_used = _grad_presence_mask(bucket.params, bucket.flat.device)
             if self.world_size > 1:
-                dist.all_reduce(
+                self._all_reduce(
                     local_used, op=dist.ReduceOp.MAX, async_op=False
-                )
-                self.stats.allreduce_calls += 1
-                self.stats.allreduce_bytes += (
-                    local_used.numel() * local_used.element_size()
                 )
             bucket.flat.zero_()
             for parameter, (start, end) in zip(bucket.params, bucket.slots):
@@ -640,12 +718,8 @@ class DistributedDataParallel(nn.Module):
                         parameter.grad.detach().reshape(-1)
                     )
             if self.world_size > 1:
-                dist.all_reduce(
+                self._all_reduce(
                     bucket.flat, op=dist.ReduceOp.SUM, async_op=False
-                )
-                self.stats.allreduce_calls += 1
-                self.stats.allreduce_bytes += (
-                    bucket.flat.numel() * bucket.flat.element_size()
                 )
             bucket.flat.div_(self.world_size)
             for index, (
@@ -670,7 +744,7 @@ class DistributedDataParallel(nn.Module):
 @dataclass
 class ReferenceRun:
     config: RunConfig
-    records: list[dict[str, Any]]
+    records: list[StepRecord]
     params: Tensor
     elapsed_s: float
 
@@ -678,10 +752,25 @@ class ReferenceRun:
 @dataclass
 class DDPRun:
     config: RunConfig
-    rank_payloads: list[dict[str, Any]]
+    rank_payloads: list[RankPayload]
     params_by_rank: list[Tensor]
     elapsed_s: float
     train_seconds: float
+
+
+def _step_passed(
+    loss_delta: float,
+    param_delta: float,
+    replica_equal: bool,
+    tolerance: float,
+) -> bool:
+    return (
+        math.isfinite(loss_delta)
+        and math.isfinite(param_delta)
+        and loss_delta <= tolerance
+        and param_delta <= tolerance
+        and replica_equal
+    )
 
 
 @dataclass
@@ -694,11 +783,40 @@ class Comparison:
     passed: bool
     max_loss_delta: float
     max_param_delta: float
+    tolerance: float
+
+    def step_passed(self, step: int) -> bool:
+        return _step_passed(
+            self.loss_deltas[step],
+            self.param_deltas[step],
+            self.replica_equal[step],
+            self.tolerance,
+        )
+
+
+def _step_record(
+    step: int, losses: Sequence[Tensor], module: nn.Module
+) -> StepRecord:
+    return {
+        "step": step,
+        "loss": float(torch.stack(list(losses)).mean().item()),
+        "checksum": parameter_sum(module),
+        "hash": state_hash(module),
+    }
+
+
+def _stack_history(
+    history: Sequence[Tensor], model: nn.Module, dtype: torch.dtype
+) -> Tensor:
+    total = sum(parameter.numel() for parameter in model.parameters())
+    if history:
+        return torch.stack(list(history))
+    return torch.empty((0, total), dtype=dtype)
 
 
 def _reference_single_process_loop(
     config: RunConfig,
-) -> tuple[list[dict[str, Any]], Tensor]:
+) -> tuple[list[StepRecord], Tensor]:
     """Train the same model and batches sequentially on one process."""
 
     dtype = config.torch_dtype
@@ -708,7 +826,7 @@ def _reference_single_process_loop(
     x, y = make_dataset(config.data_seed, dtype=dtype)
     optimizer = torch.optim.SGD(model.parameters(), lr=config.lr)
 
-    records: list[dict[str, Any]] = []
+    records: list[StepRecord] = []
     history: list[Tensor] = []
 
     for step in range(config.steps):
@@ -726,22 +844,10 @@ def _reference_single_process_loop(
             losses.append(loss.detach())
         optimizer.step()
 
-        records.append(
-            {
-                "step": step,
-                "loss": float(torch.stack(losses).mean().item()),
-                "checksum": state_checksum(model),
-                "hash": state_hash(model),
-            }
-        )
+        records.append(_step_record(step, losses, model))
         history.append(flatten_params(model).clone())
 
-    total = sum(parameter.numel() for parameter in model.parameters())
-    params = (
-        torch.stack(history)
-        if history
-        else torch.empty((0, total), dtype=dtype)
-    )
+    params = _stack_history(history, model, dtype)
     return records, params
 
 
@@ -756,15 +862,7 @@ def run_reference(config: RunConfig) -> ReferenceRun:
     )
 
 
-def worker(rank: int, config_dict: dict[str, Any], out_dir: str) -> None:
-    """One gloo rank: init, broadcast, train, and write artifacts."""
-
-    torch.set_num_threads(1)
-    config = RunConfig(**config_dict)
-    dtype = config.torch_dtype
-    output = Path(out_dir)
-    output.mkdir(parents=True, exist_ok=True)
-
+def _resolve_device(config: RunConfig, rank: int) -> torch.device:
     device = torch.device("cpu")
     if config.device != "cpu":
         if not torch.cuda.is_available():
@@ -778,6 +876,83 @@ def worker(rank: int, config_dict: dict[str, Any], out_dir: str) -> None:
         else:
             device = torch.device(config.device)
         torch.cuda.set_device(device)
+    return device
+
+
+def _train_rank(
+    ddp: DistributedDataParallel,
+    optimizer: torch.optim.Optimizer,
+    x: Tensor,
+    y: Tensor,
+    config: RunConfig,
+    rank: int,
+    device: torch.device,
+) -> tuple[list[StepRecord], list[Tensor], list[str], float]:
+    records: list[StepRecord] = []
+    history: list[Tensor] = []
+    none_grad_names: list[str] = []
+    train_started = time.perf_counter()
+
+    for step in range(config.steps):
+        indices = batch_indices(
+            step, config.batch_size, x.shape[0], config.shuffle_seed
+        )
+        batches = micro_batches(indices, config.no_sync_microbatches)
+        optimizer.zero_grad(set_to_none=True)
+        losses: list[Tensor] = []
+
+        for micro_index, batch in enumerate(batches):
+            local = rank_slice(batch, rank, config.world_size)
+            xb = x[local].to(device)
+            yb = y[local].to(device)
+            loss = F.mse_loss(ddp(xb, use_hidden=config.use_hidden), yb)
+            if (
+                config.no_sync_microbatches > 1
+                and micro_index < len(batches) - 1
+            ):
+                with ddp.no_sync():
+                    loss.backward()
+            else:
+                loss.backward()
+            losses.append(loss.detach())
+
+        ddp.sync_grads()
+        none_grad_names = ddp.missing_grad_names()
+        optimizer.step()
+
+        records.append(_step_record(step, losses, ddp.module))
+        history.append(flatten_params(ddp.module).clone())
+
+    train_seconds = time.perf_counter() - train_started
+    return records, history, none_grad_names, train_seconds
+
+
+def _write_rank_artifacts(
+    output: Path,
+    rank: int,
+    payload: RankPayload,
+    history: Sequence[Tensor],
+    model: nn.Module,
+    dtype: torch.dtype,
+) -> None:
+    params = _stack_history(history, model, dtype)
+    torch.save({"params": params}, output / f"rank-{rank}-params.pt")
+    temporary = output / f"rank-{rank}.json.tmp"
+    temporary.write_text(
+        json.dumps(payload, indent=2, allow_nan=False) + "\n"
+    )
+    os.replace(temporary, output / f"rank-{rank}.json")
+
+
+def worker(rank: int, config_dict: RunConfigDict, out_dir: str) -> None:
+    """One gloo rank: init, broadcast, train, and write artifacts."""
+
+    torch.set_num_threads(1)
+    config = RunConfig(**config_dict)
+    dtype = config.torch_dtype
+    output = Path(out_dir)
+    output.mkdir(parents=True, exist_ok=True)
+    device = _resolve_device(config, rank)
 
     rendezvous = output / "rendezvous"
     dist.init_process_group(
@@ -801,90 +976,48 @@ def worker(rank: int, config_dict: dict[str, Any], out_dir: str) -> None:
             find_unused_parameters=config.find_unused_parameters,
         )
         optimizer = torch.optim.SGD(ddp.parameters(), lr=config.lr)
-
-        records: list[dict[str, Any]] = []
-        history: list[Tensor] = []
-        none_grad_names: list[str] = []
-        train_started = time.perf_counter()
-
-        for step in range(config.steps):
-            indices = batch_indices(
-                step, config.batch_size, x.shape[0], config.shuffle_seed
-            )
-            batches = micro_batches(indices, config.no_sync_microbatches)
-            optimizer.zero_grad(set_to_none=True)
-            losses: list[Tensor] = []
-
-            for micro_index, batch in enumerate(batches):
-                local = rank_slice(batch, rank, config.world_size)
-                xb = x[local].to(device)
-                yb = y[local].to(device)
-                loss = F.mse_loss(
-                    ddp(xb, use_hidden=config.use_hidden), yb
-                )
-                if (
-                    config.no_sync_microbatches > 1
-                    and micro_index < len(batches) - 1
-                ):
-                    with ddp.no_sync():
-                        loss.backward()
-                else:
-                    loss.backward()
-                losses.append(loss.detach())
-
-            ddp.sync_grads()
-            none_grad_names = _missing_grad_params(ddp.module)
-            optimizer.step()
-
-            records.append(
-                {
-                    "step": step,
-                    "loss": float(torch.stack(losses).mean().item()),
-                    "checksum": state_checksum(ddp.module),
-                    "hash": state_hash(ddp.module),
-                }
-            )
-            history.append(flatten_params(ddp.module).clone())
-
-        train_seconds = time.perf_counter() - train_started
-        total = sum(parameter.numel() for parameter in model.parameters())
-        params = (
-            torch.stack(history)
-            if history
-            else torch.empty((0, total), dtype=dtype)
+        records, history, none_grad_names, train_seconds = _train_rank(
+            ddp, optimizer, x, y, config, rank, device
         )
-        torch.save({"params": params}, output / f"rank-{rank}-params.pt")
-
-        payload = {
+        payload: RankPayload = {
             "rank": rank,
             "world_size": config.world_size,
-            "config": asdict(config),
+            "config": cast(RunConfigDict, asdict(config)),
             "pre_broadcast_hash": ddp.pre_broadcast_hash,
             "post_broadcast_hash": ddp.post_broadcast_hash,
             "records": records,
             "none_grad_names": none_grad_names,
             "stats": asdict(ddp.stats),
-            "bucket_count": len(ddp.buckets),
-            "param_count": sum(
-                1
-                for parameter in model.parameters()
-                if parameter.requires_grad
-            ),
-            "param_bytes": sum(
-                parameter.numel() * parameter.element_size()
-                for parameter in model.parameters()
-                if parameter.requires_grad
-            ),
+            "bucket_count": ddp.bucket_count,
+            "param_count": ddp.trainable_param_count,
+            "param_bytes": ddp.trainable_param_bytes,
             "train_seconds": train_seconds,
         }
-        temporary = output / f"rank-{rank}.json.tmp"
-        temporary.write_text(
-            json.dumps(payload, indent=2, allow_nan=False) + "\n"
-        )
-        os.replace(temporary, output / f"rank-{rank}.json")
+        _write_rank_artifacts(output, rank, payload, history, model, dtype)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
+
+
+def _load_rank_artifacts(
+    output: Path, world_size: int
+) -> tuple[list[RankPayload], list[Tensor]]:
+    payloads: list[RankPayload] = []
+    histories: list[Tensor] = []
+    for rank in range(world_size):
+        payloads.append(
+            cast(
+                RankPayload,
+                json.loads((output / f"rank-{rank}.json").read_text()),
+            )
+        )
+        loaded = torch.load(
+            output / f"rank-{rank}-params.pt",
+            map_location="cpu",
+            weights_only=True,
+        )
+        histories.append(loaded["params"])
+    return payloads, histories
 
 
 def run_ddp(config: RunConfig) -> DDPRun:
@@ -893,24 +1026,14 @@ def run_ddp(config: RunConfig) -> DDPRun:
         started = time.perf_counter()
         mp.spawn(
             worker,
-            args=(asdict(config), str(output)),
+            args=(cast(RunConfigDict, asdict(config)), str(output)),
             nprocs=config.world_size,
             join=True,
         )
         elapsed = time.perf_counter() - started
-
-        payloads: list[dict[str, Any]] = []
-        histories: list[Tensor] = []
-        for rank in range(config.world_size):
-            payloads.append(
-                json.loads((output / f"rank-{rank}.json").read_text())
-            )
-            loaded = torch.load(
-                output / f"rank-{rank}-params.pt",
-                map_location="cpu",
-                weights_only=True,
-            )
-            histories.append(loaded["params"])
+        payloads, histories = _load_rank_artifacts(
+            output, config.world_size
+        )
 
     for rank, payload in enumerate(payloads):
         if payload["rank"] != rank:
@@ -939,7 +1062,7 @@ def mean_rank_loss(run: DDPRun, step: int) -> float:
     ) / run.config.world_size
 
 
-def _finite_max(values: Sequence[float]) -> float:
+def _max_or_inf_on_nonfinite(values: Sequence[float]) -> float:
     if any(not math.isfinite(value) for value in values):
         return math.inf
     return max(values, default=0.0)
@@ -952,7 +1075,7 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
     if len(run.rank_payloads) != config.world_size:
         raise RuntimeError("rank payload count does not match world_size")
 
-    tolerance = 1e-12 if config.dtype == "float64" else 1e-6
+    tolerance = config.tolerance
     replica_equal: list[bool] = []
     loss_deltas: list[float] = []
     param_deltas: list[float] = []
@@ -996,17 +1119,14 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
         )
         > 1
     )
-    passed = (
-        broadcast_ok
-        and all(replica_equal)
-        and all(
-            math.isfinite(delta) and delta <= tolerance
-            for delta in loss_deltas
+    passed = broadcast_ok and all(
+        _step_passed(
+            loss_deltas[step],
+            param_deltas[step],
+            replica_equal[step],
+            tolerance,
         )
-        and all(
-            math.isfinite(delta) and delta <= tolerance
-            for delta in param_deltas
-        )
+        for step in range(config.steps)
     )
     return Comparison(
         replica_equal=replica_equal,
@@ -1015,8 +1135,9 @@ def compare_runs(run: DDPRun, reference: ReferenceRun) -> Comparison:
         broadcast_ok=broadcast_ok,
         pre_hashes_differ=pre_hashes_differ,
         passed=passed,
-        max_loss_delta=_finite_max(loss_deltas),
-        max_param_delta=_finite_max(param_deltas),
+        max_loss_delta=_max_or_inf_on_nonfinite(loss_deltas),
+        max_param_delta=_max_or_inf_on_nonfinite(param_deltas),
+        tolerance=tolerance,
     )
 
 
@@ -1045,14 +1166,14 @@ def _print_config(config: RunConfig) -> None:
     )
 
 
-def _print_broadcast(run: DDPRun) -> None:
+def _print_broadcast(run: DDPRun, comparison: Comparison) -> None:
     pre = [payload["pre_broadcast_hash"][:12] for payload in run.rank_payloads]
     post = [payload["post_broadcast_hash"][:12] for payload in run.rank_payloads]
     bytes_per_rank = run.rank_payloads[0]["stats"]["broadcast_bytes"]
     print(f"broadcast pre hashes:  {pre}")
     print(f"broadcast post hashes: {post}")
     print(f"broadcast bytes/rank:  {bytes_per_rank}")
-    if len({*pre}) > 1:
+    if comparison.pre_hashes_differ:
         print("broadcast proof: rank-specific initial state differed before broadcast")
     else:
         print("broadcast proof: ranks shared the initialization seed")
@@ -1066,7 +1187,7 @@ def run_demo(config: RunConfig) -> int:
     reference = run_reference(config)
     run = run_ddp(config)
     comparison = compare_runs(run, reference)
-    _print_broadcast(run)
+    _print_broadcast(run, comparison)
 
     losses: list[float] = []
     if config.steps:
@@ -1082,18 +1203,13 @@ def run_demo(config: RunConfig) -> int:
             rank_zero = run.rank_payloads[0]["records"][step]
             ddp_loss = mean_rank_loss(run, step)
             losses.append(ddp_loss)
-            loss_delta = abs(ddp_loss - ref_record["loss"])
+            loss_delta = comparison.loss_deltas[step]
             checksum_delta = abs(
                 rank_zero["checksum"] - ref_record["checksum"]
             )
             param_delta = comparison.param_deltas[step]
             replicas = "exact" if comparison.replica_equal[step] else "differ"
-            tolerance = 1e-12 if config.dtype == "float64" else 1e-6
-            step_ok = (
-                loss_delta <= tolerance
-                and param_delta <= tolerance
-                and comparison.replica_equal[step]
-            )
+            step_ok = comparison.step_passed(step)
             print(
                 f"{step:>4} {ref_record['loss']:>10.6f} "
                 f"{ddp_loss:>10.6f} {loss_delta:>9.2e} "
@@ -1173,7 +1289,7 @@ def run_benchmark(config: RunConfig) -> int:
         ).item()
         for step in range(config.steps)
     )
-    tolerance = 1e-12 if config.dtype == "float64" else 1e-6
+    tolerance = config.tolerance
 
     print()
     print(
@@ -1226,13 +1342,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--bucket-cap-mb", type=float, default=25.0)
     parser.add_argument(
-        "--sync-mode", choices=("bucketed", "naive"), default="bucketed"
+        "--sync-mode", choices=SYNC_MODES, default="bucketed"
     )
     parser.add_argument("--no-sync-microbatches", type=int, default=1)
     parser.add_argument("--seed", type=int, default=DEFAULT_SEED)
     parser.add_argument("--data-seed", type=int, default=DATA_SEED)
     parser.add_argument(
-        "--dtype", choices=("float64", "float32"), default="float64"
+        "--dtype", choices=DTYPES, default="float64"
     )
     parser.add_argument("--backend", default="gloo")
     parser.add_argument("--device", default="cpu")

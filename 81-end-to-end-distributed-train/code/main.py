@@ -27,7 +27,7 @@ from dataclasses import asdict, dataclass
 from datetime import timedelta
 from itertools import batched
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal, TypedDict, cast
 
 warnings.filterwarnings("ignore", message=r"Failed to initialize NumPy:.*")
 
@@ -58,6 +58,93 @@ BATCH_PHASE_STRIDE = 16
 LOSS_NOISE_TOLERANCE = 1e-6
 COLLECTIVE_TIMEOUT_S = 120
 CHECKPOINT_ENTRY_BYTES = 1024
+
+BackendName = Literal["gloo", "nccl"]
+DeviceName = Literal["cpu", "cuda"]
+BACKENDS: tuple[BackendName, BackendName] = ("gloo", "nccl")
+DEVICES: tuple[DeviceName, DeviceName] = ("cpu", "cuda")
+
+
+class StepRecordPayload(TypedDict):
+    step: int
+    loss: float
+    param_norm: float
+    param_hash: str
+    replica_equal: bool
+    checkpoint: bool
+
+
+class MemoryProfileDict(TypedDict):
+    params_bytes: int
+    grads_bytes: int
+    optimizer_bytes: int
+    total_bytes: int
+    formula_bytes: int
+    formula_ok: bool
+
+
+class CommStatsDict(TypedDict):
+    reduce_scatter_calls: int
+    allgather_calls: int
+    reduce_scatter_bytes: int
+    allgather_bytes: int
+    calls: int
+    payload_bytes: int
+
+
+class RunConfigDict(TypedDict):
+    world_size: int
+    steps: int
+    checkpoint_step: int
+    batch_size: int
+    lr: float
+    seed: int
+    data_seed: int
+    backend: BackendName
+    device: DeviceName
+
+
+class RankPayload(TypedDict):
+    rank: int
+    world_size: int
+    param_count: int
+    pre_init_hash: str
+    post_init_hash: str
+    records: list[StepRecordPayload]
+    memory: MemoryProfileDict
+    comm: CommStatsDict
+    resume_verified: bool
+    checkpoint_step: int
+    train_seconds: float
+    device: str
+
+
+class ShardEntryDict(TypedDict):
+    rank: int
+    path: str
+    sha256: str
+    param_shard_offset: int
+    param_shard_numel: int
+
+
+class ShardManifestDict(TypedDict):
+    schema_version: int
+    world_size: int
+    step: int
+    param_numel: int
+    shard_numel: int
+    optimizer_bytes_per_rank: int
+    adam_step: int
+    shards: list[ShardEntryDict]
+
+
+class ShardHeaderDict(TypedDict):
+    format_version: int
+    rank: int
+    step: int
+    param_shard_offset: int
+    param_shard_numel: int
+    adam_step: int
 
 
 # ---------------------------------------------------------------------------
@@ -168,6 +255,10 @@ def make_corpus(seed: int, total_tokens: int) -> Tensor:
     return (positions + seed) % VOCAB_SIZE
 
 
+def required_corpus_tokens(batch_size: int) -> int:
+    return (batch_size - 1) * BATCH_PHASE_STRIDE + SEQ_LEN + 1
+
+
 def make_batch(
     corpus: Tensor, batch_size: int = BATCH_SIZE
 ) -> tuple[Tensor, Tensor]:
@@ -178,10 +269,10 @@ def make_batch(
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError("batch_size must be a positive integer")
     starts = torch.arange(batch_size, dtype=torch.long) * BATCH_PHASE_STRIDE
-    if int(starts[-1]) + SEQ_LEN >= corpus.numel():
+    needed = required_corpus_tokens(batch_size)
+    if needed > corpus.numel():
         raise ValueError(
-            f"corpus has {corpus.numel()} tokens, need at least "
-            f"{int(starts[-1]) + SEQ_LEN + 1}"
+            f"corpus has {corpus.numel()} tokens, need at least {needed}"
         )
     inputs = torch.stack([corpus[start : start + SEQ_LEN] for start in starts])
     targets = torch.stack(
@@ -294,8 +385,8 @@ class RunConfig:
     lr: float = DEFAULT_LR
     seed: int = DEFAULT_SEED
     data_seed: int = DEFAULT_DATA_SEED
-    backend: str = "gloo"
-    device: str = "cpu"
+    backend: BackendName = "gloo"
+    device: DeviceName = "cpu"
 
     def __post_init__(self) -> None:
         if type(self.world_size) is not int or self.world_size < 1:
@@ -315,10 +406,7 @@ class RunConfig:
             raise ValueError("seed must be a non-negative integer")
         if type(self.data_seed) is not int or self.data_seed < 0:
             raise ValueError("data_seed must be a non-negative integer")
-        if (
-            (self.batch_size - 1) * BATCH_PHASE_STRIDE + SEQ_LEN
-            >= CORPUS_TOKENS
-        ):
+        if required_corpus_tokens(self.batch_size) > CORPUS_TOKENS:
             raise ValueError(
                 f"batch_size {self.batch_size} does not fit in the corpus"
             )
@@ -330,9 +418,9 @@ class RunConfig:
             raise ValueError("lr must be a positive finite number") from exc
         if not math.isfinite(lr_value) or lr_value <= 0:
             raise ValueError("lr must be a positive finite number")
-        if self.backend not in ("gloo", "nccl"):
+        if self.backend not in BACKENDS:
             raise ValueError(f"unsupported backend {self.backend!r}")
-        if self.device not in ("cpu", "cuda"):
+        if self.device not in DEVICES:
             raise ValueError(f"unsupported device {self.device!r}")
         if self.device == "cpu" and self.backend == "nccl":
             raise ValueError("the nccl backend requires a CUDA device")
@@ -431,7 +519,7 @@ class CommStats:
     def payload_bytes(self) -> int:
         return self.reduce_scatter_bytes + self.allgather_bytes
 
-    def as_dict(self) -> dict[str, int]:
+    def as_dict(self) -> CommStatsDict:
         return {
             "reduce_scatter_calls": self.reduce_scatter_calls,
             "allgather_calls": self.allgather_calls,
@@ -467,6 +555,7 @@ class DDPBroadcast:
                     dist.broadcast(tensor.data, src=0)
 
     def mean(self, value: float) -> float:
+        """Return the all-reduced scalar mean across ranks."""
         if self.world_size == 1:
             return float(value)
         tensor = torch.tensor(float(value), dtype=torch.float32, device=self.device)
@@ -488,7 +577,7 @@ class MemoryProfile:
     formula_bytes: int
     formula_ok: bool
 
-    def as_dict(self) -> dict[str, int | bool]:
+    def as_dict(self) -> MemoryProfileDict:
         return {
             "params_bytes": self.params_bytes,
             "grads_bytes": self.grads_bytes,
@@ -606,7 +695,7 @@ class Zero1Optimizer:
             if not parameter.requires_grad:
                 raise RuntimeError("model parameter became frozen after optimizer construction")
 
-    def assert_finite(self, rank: int, step: int) -> None:
+    def assert_state_finite(self, rank: int, step: int) -> None:
         for name in ("master", "exp_avg", "exp_avg_sq"):
             tensor = getattr(self, name)
             if not bool(torch.isfinite(tensor).all()):
@@ -614,12 +703,7 @@ class Zero1Optimizer:
                     f"non-finite optimizer state {name} at rank={rank} step={step}"
                 )
 
-    def step(self) -> None:
-        self._validate_model()
-        if self.world_size > 1 or (
-            dist.is_available() and dist.is_initialized()
-        ):
-            self._require_group()
+    def _reduce_scatter_gradients(self) -> Tensor:
         grad_flat = flatten_grads(self.model)
         grad_padded = pad_flat(grad_flat, self.spec)
         if self.world_size > 1:
@@ -635,9 +719,10 @@ class Zero1Optimizer:
             self.comm.reduce_scatter_bytes += (
                 grad_padded.numel() * grad_padded.element_size()
             )
-        else:
-            grad_shard = grad_padded.narrow(0, 0, self.spec.shard_numel)
+            return grad_shard
+        return grad_padded.narrow(0, 0, self.spec.shard_numel)
 
+    def _apply_adam_update(self, grad_shard: Tensor) -> None:
         grad_fp32 = grad_shard.to(torch.float32)
         if self.world_size > 1:
             grad_fp32.div_(self.world_size)
@@ -665,6 +750,7 @@ class Zero1Optimizer:
             value=-self.lr / bias_correction1,
         )
 
+    def _all_gather_parameters(self) -> None:
         param_shard = self.master.to(self.compute_dtype)
         if self.world_size > 1:
             full = torch.empty(
@@ -680,6 +766,16 @@ class Zero1Optimizer:
         unflatten_into(
             self.model, full.narrow(0, 0, self.total_numel)
         )
+
+    def step(self) -> None:
+        self._validate_model()
+        if self.world_size > 1 or (
+            dist.is_available() and dist.is_initialized()
+        ):
+            self._require_group()
+        grad_shard = self._reduce_scatter_gradients()
+        self._apply_adam_update(grad_shard)
+        self._all_gather_parameters()
 
     def state_nbytes(self) -> int:
         return (
@@ -732,7 +828,9 @@ def measure_memory(
         if parameter.grad is not None
     )
     optimizer_bytes = optimizer.state_nbytes()
-    formula_bytes = 12 * optimizer.total_numel // optimizer.world_size
+    formula_bytes = memory_formula_bytes(
+        optimizer.total_numel, optimizer.world_size
+    )
     return MemoryProfile(
         params_bytes=params_bytes,
         grads_bytes=grads_bytes,
@@ -756,6 +854,14 @@ SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 MAX_MANIFEST_BYTES = 1 << 20
 MAX_SHARD_HEADER_BYTES = 4096
 PAYLOAD_BYTES_PER_ELEMENT = 14
+
+
+def memory_formula_bytes(total_numel: int, world_size: int) -> int:
+    return 12 * total_numel // world_size
+
+
+def optimizer_shard_bytes(shard_numel: int) -> int:
+    return 12 * shard_numel
 
 
 class CheckpointError(Exception):
@@ -851,6 +957,19 @@ class RankState:
         )
 
 
+def _first_nonfinite_rank_field(state: RankState) -> str | None:
+    for name in ("master_fp32", "exp_avg_fp32", "exp_avg_sq_fp32"):
+        values = getattr(state, name)
+        if not all(math.isfinite(float(value)) for value in values):
+            return f"{name} contains a non-finite value"
+    if not all(
+        math.isfinite(float(value[0]))
+        for value in struct.iter_unpack("<e", state.param_fp16)
+    ):
+        return "param_fp16 contains a non-finite value"
+    return None
+
+
 @dataclass(frozen=True)
 class ShardEntry:
     rank: int
@@ -877,7 +996,7 @@ class ShardEntry:
         if type(self.param_shard_numel) is not int or self.param_shard_numel < 1:
             raise ManifestError("param_shard_numel must be a positive integer")
 
-    def as_dict(self) -> dict[str, object]:
+    def as_dict(self) -> ShardEntryDict:
         return {
             "rank": self.rank,
             "path": self.path,
@@ -949,7 +1068,9 @@ class ShardManifest:
             raise ManifestError(
                 f"shard_numel must be {expected_shard}, got {self.shard_numel}"
             )
-        if self.optimizer_bytes_per_rank != 12 * self.shard_numel:
+        if self.optimizer_bytes_per_rank != optimizer_shard_bytes(
+            self.shard_numel
+        ):
             raise ManifestError(
                 "optimizer_bytes_per_rank must be 12 * shard_numel"
             )
@@ -982,7 +1103,7 @@ class ShardManifest:
         if offset != self.param_numel:
             raise ManifestError("shard lengths do not cover param_numel")
 
-    def as_dict(self) -> dict[str, object]:
+    def as_dict(self) -> ShardManifestDict:
         return {
             "schema_version": SCHEMA_VERSION,
             "world_size": self.world_size,
@@ -1141,7 +1262,7 @@ def _assert_step_not_older_than_committed(root: Path, step: int) -> None:
 
 def _shard_header(
     state: RankState, step: int, offset: int
-) -> dict[str, int]:
+) -> ShardHeaderDict:
     return {
         "format_version": SHARD_FORMAT_VERSION,
         "rank": state.rank,
@@ -1170,6 +1291,16 @@ def _clear_shard_files(directory: Path) -> None:
     for path in directory.glob("rank*.bin*"):
         if path.is_file() or path.is_symlink():
             path.unlink()
+
+
+def _write_temp_and_replace(
+    temporary: Path, final: Path, data: bytes
+) -> None:
+    with open(temporary, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(temporary, final)
 
 
 def write_rank_shard(
@@ -1217,11 +1348,7 @@ def write_rank_shard(
     if temporary.exists():
         temporary.unlink()
     blob = _serialize_shard(state, step, offset)
-    with open(temporary, "wb") as handle:
-        handle.write(blob)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, final_path)
+    _write_temp_and_replace(temporary, final_path, blob)
     _fsync_dir(step_dir)
     return ShardEntry(
         rank=state.rank,
@@ -1275,17 +1402,15 @@ def commit_manifest(
         step=step,
         param_numel=total_numel,
         shard_numel=ceil_div(total_numel, world_size),
-        optimizer_bytes_per_rank=12 * ceil_div(total_numel, world_size),
+        optimizer_bytes_per_rank=optimizer_shard_bytes(
+            ceil_div(total_numel, world_size)
+        ),
         adam_step=adam_step,
         shards=ordered,
     )
     manifest_bytes = manifest.to_json().encode("utf-8")
     temporary = step_dir / (MANIFEST_NAME + ".tmp")
-    with open(temporary, "wb") as handle:
-        handle.write(manifest_bytes)
-        handle.flush()
-        os.fsync(handle.fileno())
-    os.replace(temporary, step_dir / MANIFEST_NAME)
+    _write_temp_and_replace(temporary, step_dir / MANIFEST_NAME, manifest_bytes)
     _fsync_dir(step_dir)
     return step_dir
 
@@ -1552,7 +1677,7 @@ def assert_finite(
                 f"non-finite gradient for {name} at rank={rank} step={step}"
             )
     if optimizer is not None:
-        optimizer.assert_finite(rank, step)
+        optimizer.assert_state_finite(rank, step)
 
 
 def _batch_loss(model: nn.Module, inputs: Tensor, targets: Tensor) -> Tensor:
@@ -1562,7 +1687,7 @@ def _batch_loss(model: nn.Module, inputs: Tensor, targets: Tensor) -> Tensor:
     )
 
 
-def _write_json(path: Path, payload: dict[str, Any]) -> None:
+def _write_json(path: Path, payload: RankPayload) -> None:
     temporary = path.with_suffix(path.suffix + ".tmp")
     temporary.write_text(
         json.dumps(payload, indent=2, sort_keys=True, allow_nan=False) + "\n"
@@ -1570,18 +1695,154 @@ def _write_json(path: Path, payload: dict[str, Any]) -> None:
     os.replace(temporary, path)
 
 
-def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
-    config = RunConfig(**config_dict)
-    run_path = Path(run_dir)
-    torch.set_num_threads(1)
-
+def _resolve_worker_device(config: RunConfig, rank: int) -> torch.device:
     if config.device == "cuda":
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA device requested but CUDA is unavailable")
         torch.cuda.set_device(rank)
-        device = torch.device(f"cuda:{rank}")
-    else:
-        device = torch.device("cpu")
+        return torch.device(f"cuda:{rank}")
+    return torch.device("cpu")
+
+
+def _replicas_equal(
+    param_norm: float,
+    param_hash: str,
+    device: torch.device,
+    world_size: int,
+) -> bool:
+    if world_size == 1:
+        return True
+    norm_tensor = torch.tensor([param_norm], dtype=torch.float64, device=device)
+    digest_tensor = torch.tensor(
+        list(bytes.fromhex(param_hash)),
+        dtype=torch.uint8,
+        device=device,
+    )
+    gathered_norms = [torch.empty_like(norm_tensor) for _ in range(world_size)]
+    gathered_digests = [
+        torch.empty_like(digest_tensor) for _ in range(world_size)
+    ]
+    dist.all_gather(gathered_norms, norm_tensor)
+    dist.all_gather(gathered_digests, digest_tensor)
+    return all(
+        torch.equal(item, digest_tensor)
+        and abs(float(gathered_norms[index].item()) - param_norm) <= 1e-12
+        for index, item in enumerate(gathered_digests)
+    )
+
+
+def _gather_fixed_bytes(
+    payload: bytes, width: int, world_size: int, device: torch.device
+) -> list[bytes]:
+    buffer = torch.zeros(width, dtype=torch.uint8, device=device)
+    if payload:
+        buffer[: len(payload)] = torch.tensor(
+            list(payload), dtype=torch.uint8, device=device
+        )
+    gathered = [torch.empty_like(buffer) for _ in range(world_size)]
+    dist.all_gather(gathered, buffer)
+    return [bytes(item.tolist()).rstrip(b"\x00") for item in gathered]
+
+
+def _snapshot_and_commit_checkpoint(
+    rank: int,
+    config: RunConfig,
+    optimizer: Zero1Optimizer,
+    flat: Tensor,
+    checkpoint_dir: Path,
+    device: torch.device,
+) -> RankState:
+    snapshot = optimizer.local_state(flat)
+    step = config.checkpoint_step
+    entry = write_rank_shard(
+        checkpoint_dir,
+        step,
+        snapshot,
+        PARAM_COUNT,
+        config.world_size,
+    )
+    dist.barrier()
+    entry_payload = json.dumps(entry.as_dict(), sort_keys=True).encode("utf-8")
+    if len(entry_payload) > CHECKPOINT_ENTRY_BYTES:
+        raise CheckpointError("checkpoint entry metadata is too large")
+    gathered_entries = _gather_fixed_bytes(
+        entry_payload, CHECKPOINT_ENTRY_BYTES, config.world_size, device
+    )
+    if rank == 0:
+        entries: list[ShardEntry] = []
+        for raw in gathered_entries:
+            entries.append(ShardEntry.from_dict(json.loads(raw)))
+        commit_manifest(
+            checkpoint_dir,
+            step,
+            entries,
+            PARAM_COUNT,
+            config.world_size,
+            snapshot.adam_step,
+        )
+    dist.barrier()
+    return snapshot
+
+
+def _collect_resume_failures(
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    resume_error: Exception | None,
+) -> list[tuple[int, str]]:
+    error_text = (
+        ""
+        if resume_error is None
+        else f"{type(resume_error).__name__}: {resume_error}"
+    )
+    if world_size == 1:
+        return [(0, error_text)] if error_text else []
+    error_bytes = error_text.encode("utf-8")[:4096]
+    messages = _gather_fixed_bytes(error_bytes, 4096, world_size, device)
+    failures = [
+        (rank_index, message.decode("utf-8", errors="replace"))
+        for rank_index, message in enumerate(messages)
+    ]
+    return [(index, message) for index, message in failures if message]
+
+
+def _build_rank_payload(
+    rank: int,
+    config: RunConfig,
+    count: int,
+    pre_init_hash: str,
+    post_init_hash: str,
+    records: Sequence[StepRecordPayload],
+    memory: MemoryProfile,
+    comm: CommStats,
+    resume_verified: bool,
+    checkpoint_step: int,
+    train_seconds: float,
+    device: torch.device,
+) -> RankPayload:
+    return {
+        "rank": rank,
+        "world_size": config.world_size,
+        "param_count": count,
+        "pre_init_hash": pre_init_hash,
+        "post_init_hash": post_init_hash,
+        "records": list(records),
+        "memory": memory.as_dict(),
+        "comm": comm.as_dict(),
+        "resume_verified": resume_verified,
+        "checkpoint_step": checkpoint_step,
+        "train_seconds": train_seconds,
+        "device": str(device),
+    }
+
+
+def _train_worker(
+    rank: int, config_dict: RunConfigDict, run_dir: str
+) -> None:
+    config = RunConfig(**config_dict)
+    run_path = Path(run_dir)
+    torch.set_num_threads(1)
+    device = _resolve_worker_device(config, rank)
 
     dist.init_process_group(
         backend=config.backend,
@@ -1619,7 +1880,7 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
         targets = all_targets[start:stop].to(device)
 
         checkpoint_dir = run_path / "checkpoint"
-        records: list[dict[str, Any]] = []
+        records: list[StepRecordPayload] = []
         memory: MemoryProfile | None = None
         snapshot: RankState | None = None
         train_started = time.perf_counter()
@@ -1641,91 +1902,28 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
             flat = flatten_params(model)
             param_norm = float(torch.linalg.vector_norm(flat.float()).item())
             param_hash = state_digest(flat)
-            if config.world_size == 1:
-                replica_equal = True
-            else:
-                norm_tensor = torch.tensor(
-                    [param_norm], dtype=torch.float64, device=device
-                )
-                digest_tensor = torch.tensor(
-                    list(bytes.fromhex(param_hash)),
-                    dtype=torch.uint8,
-                    device=device,
-                )
-                gathered_norms = [
-                    torch.empty_like(norm_tensor)
-                    for _ in range(config.world_size)
-                ]
-                gathered_digests = [
-                    torch.empty_like(digest_tensor)
-                    for _ in range(config.world_size)
-                ]
-                dist.all_gather(gathered_norms, norm_tensor)
-                dist.all_gather(gathered_digests, digest_tensor)
-                replica_equal = all(
-                    torch.equal(item, digest_tensor)
-                    and abs(float(gathered_norms[index].item()) - param_norm)
-                    <= 1e-12
-                    for index, item in enumerate(gathered_digests)
-                )
+            replica_equal = _replicas_equal(
+                param_norm, param_hash, device, config.world_size
+            )
             if not replica_equal:
                 raise ReplicaDivergenceError(
                     f"rank {rank} diverged at step {step}"
                 )
 
             if step == config.checkpoint_step:
-                snapshot = optimizer.local_state(flat)
-                entry = write_rank_shard(
-                    checkpoint_dir,
-                    step,
-                    snapshot,
-                    PARAM_COUNT,
-                    config.world_size,
+                snapshot = _snapshot_and_commit_checkpoint(
+                    rank, config, optimizer, flat, checkpoint_dir, device
                 )
-                dist.barrier()
-                entry_payload = json.dumps(
-                    entry.as_dict(), sort_keys=True
-                ).encode("utf-8")
-                if len(entry_payload) > CHECKPOINT_ENTRY_BYTES:
-                    raise CheckpointError("checkpoint entry metadata is too large")
-                entry_buffer = torch.zeros(
-                    CHECKPOINT_ENTRY_BYTES, dtype=torch.uint8, device=device
-                )
-                entry_buffer[: len(entry_payload)] = torch.tensor(
-                    list(entry_payload), dtype=torch.uint8, device=device
-                )
-                gathered_entries = [
-                    torch.empty_like(entry_buffer)
-                    for _ in range(config.world_size)
-                ]
-                dist.all_gather(gathered_entries, entry_buffer)
-                if rank == 0:
-                    entries: list[ShardEntry] = []
-                    for buffer in gathered_entries:
-                        raw = bytes(buffer.tolist()).rstrip(b"\x00")
-                        entries.append(
-                            ShardEntry.from_dict(json.loads(raw))
-                        )
-                    commit_manifest(
-                        checkpoint_dir,
-                        step,
-                        entries,
-                        PARAM_COUNT,
-                        config.world_size,
-                        snapshot.adam_step,
-                    )
-                dist.barrier()
 
-            records.append(
-                {
-                    "step": step,
-                    "loss": global_loss,
-                    "param_norm": param_norm,
-                    "param_hash": param_hash,
-                    "replica_equal": replica_equal,
-                    "checkpoint": step == config.checkpoint_step,
-                }
-            )
+            record: StepRecordPayload = {
+                "step": step,
+                "loss": global_loss,
+                "param_norm": param_norm,
+                "param_hash": param_hash,
+                "replica_equal": replica_equal,
+                "checkpoint": step == config.checkpoint_step,
+            }
+            records.append(record)
 
         train_seconds = time.perf_counter() - train_started
         if snapshot is None or memory is None:
@@ -1736,60 +1934,30 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
             verify_resume(checkpoint_dir, snapshot, config.world_size)
         except Exception as exc:  # noqa: BLE001 - report and fail through the group
             resume_error = exc
-        error_text = (
-            ""
-            if resume_error is None
-            else f"{type(resume_error).__name__}: {resume_error}"
+        failures = _collect_resume_failures(
+            rank, config.world_size, device, resume_error
         )
-        if config.world_size == 1:
-            failures = [(0, error_text)] if error_text else []
-        else:
-            error_bytes = error_text.encode("utf-8")[:4096]
-            error_buffer = torch.zeros(4096, dtype=torch.uint8, device=device)
-            if error_bytes:
-                error_buffer[: len(error_bytes)] = torch.tensor(
-                    list(error_bytes), dtype=torch.uint8, device=device
-                )
-            gathered_errors = [
-                torch.empty_like(error_buffer)
-                for _ in range(config.world_size)
-            ]
-            dist.all_gather(gathered_errors, error_buffer)
-            failures = [
-                (
-                    rank_index,
-                    bytes(buffer.tolist())
-                    .rstrip(b"\x00")
-                    .decode("utf-8", errors="replace"),
-                )
-                for rank_index, buffer in enumerate(gathered_errors)
-            ]
-            failures = [
-                (index, message) for index, message in failures if message
-            ]
         if failures:
             failing_rank, message = failures[0]
             raise CheckpointError(
                 f"resume verification failed on rank {failing_rank}: {message}"
             ) from (resume_error if failing_rank == rank else None)
 
-        _write_json(
-            run_path / f"rank-{rank}.json",
-            {
-                "rank": rank,
-                "world_size": config.world_size,
-                "param_count": count,
-                "pre_init_hash": pre_init_hash,
-                "post_init_hash": post_init_hash,
-                "records": records,
-                "memory": memory.as_dict(),
-                "comm": optimizer.comm.as_dict(),
-                "resume_verified": True,
-                "checkpoint_step": config.checkpoint_step,
-                "train_seconds": train_seconds,
-                "device": str(device),
-            },
+        payload = _build_rank_payload(
+            rank,
+            config,
+            count,
+            pre_init_hash,
+            post_init_hash,
+            records,
+            memory,
+            optimizer.comm,
+            True,
+            config.checkpoint_step,
+            train_seconds,
+            device,
         )
+        _write_json(run_path / f"rank-{rank}.json", payload)
     finally:
         if dist.is_initialized():
             dist.destroy_process_group()
@@ -1797,24 +1965,24 @@ def _train_worker(rank: int, config_dict: dict[str, Any], run_dir: str) -> None:
 
 def run_distributed(
     config: RunConfig, run_dir: str | Path
-) -> list[dict[str, Any]]:
+) -> list[RankPayload]:
     run_path = Path(run_dir).resolve()
     run_path.mkdir(parents=True, exist_ok=True)
     try:
         mp.spawn(
             _train_worker,
-            args=(asdict(config), str(run_path)),
+            args=(cast(RunConfigDict, asdict(config)), str(run_path)),
             nprocs=config.world_size,
             join=True,
         )
     except Exception as exc:  # noqa: BLE001 - preserve the child failure message
         raise RuntimeError(f"distributed training failed: {exc}") from exc
-    payloads: list[dict[str, Any]] = []
+    payloads: list[RankPayload] = []
     for rank in range(config.world_size):
         path = run_path / f"rank-{rank}.json"
         if not path.is_file():
             raise RuntimeError(f"rank {rank} did not write {path.name}")
-        payloads.append(json.loads(path.read_text()))
+        payloads.append(cast(RankPayload, json.loads(path.read_text())))
     return payloads
 
 
@@ -1828,36 +1996,21 @@ def _finite_number(value: object) -> bool:
     return math.isfinite(numeric)
 
 
-def _rank_state_finite_error(state: RankState) -> str | None:
-    for name in ("master_fp32", "exp_avg_fp32", "exp_avg_sq_fp32"):
-        values = getattr(state, name)
-        if not all(math.isfinite(float(value)) for value in values):
-            return f"{name} contains a non-finite value"
-    if not all(
-        math.isfinite(float(value[0]))
-        for value in struct.iter_unpack("<e", state.param_fp16)
-    ):
-        return "param_fp16 contains a non-finite value"
-    return None
-
-
-def validate_run(
-    config: RunConfig,
-    payloads: Sequence[dict[str, Any]],
-    checkpoint_dir: str | Path,
-) -> list[str]:
+def _validate_payload_envelope(
+    config: RunConfig, payloads: Sequence[RankPayload]
+) -> tuple[list[RankPayload], list[str], bool]:
     failures: list[str] = []
     if len(payloads) != config.world_size:
         failures.append(
             f"expected {config.world_size} rank payloads, got {len(payloads)}"
         )
-        return failures
+        return [], failures, False
     ordered = sorted(payloads, key=lambda payload: payload.get("rank", -1))
     if [payload.get("rank") for payload in ordered] != list(
         range(config.world_size)
     ):
         failures.append("rank payloads are not contiguous from 0")
-        return failures
+        return [], failures, False
     for payload in ordered:
         if payload.get("world_size") != config.world_size:
             failures.append(f"rank {payload.get('rank')} world_size mismatch")
@@ -1868,10 +2021,16 @@ def validate_run(
         if not payload.get("resume_verified"):
             failures.append(f"rank {payload.get('rank')} did not verify resume")
     if any(len(payload.get("records", [])) != config.steps for payload in ordered):
-        return failures
+        return ordered, failures, False
+    return ordered, failures, True
 
-    records_by_rank = [payload.get("records", []) for payload in ordered]
+
+def _validate_step_records(
+    ordered: Sequence[RankPayload],
+) -> tuple[list[str], set[int]]:
+    failures: list[str] = []
     invalid_steps: set[int] = set()
+    records_by_rank = [payload.get("records", []) for payload in ordered]
     for rank, records in enumerate(records_by_rank):
         for index, record in enumerate(records):
             if not isinstance(record, dict):
@@ -1904,7 +2063,14 @@ def validate_run(
                     f"rank {rank} invalid replica_equal at step {index + 1}"
                 )
                 invalid_steps.add(index)
+    return failures, invalid_steps
 
+
+def _validate_loss_monotonicity(
+    records_by_rank: Sequence[Sequence[dict[str, Any]]],
+    invalid_steps: set[int],
+) -> list[str]:
+    failures: list[str] = []
     reference = records_by_rank[0] if records_by_rank else []
     losses = [
         float(record["loss"])
@@ -1926,8 +2092,17 @@ def validate_run(
                 f"loss not monotonic at step {step + 1}: "
                 f"{current:.8f} > {previous:.8f}"
             )
+    return failures
 
-    for index in range(config.steps):
+
+def _validate_cross_rank(
+    ordered: Sequence[RankPayload],
+    records_by_rank: Sequence[Sequence[dict[str, Any]]],
+    invalid_steps: set[int],
+    steps: int,
+) -> list[str]:
+    failures: list[str] = []
+    for index in range(steps):
         if index in invalid_steps:
             continue
         ranks = [records[index] for records in records_by_rank]
@@ -1942,8 +2117,14 @@ def validate_run(
             failures.append(f"losses differ across ranks at step {index + 1}")
         if not all(record["replica_equal"] is True for record in ranks):
             failures.append(f"replica flag false at step {index + 1}")
+    return failures
 
-    expected_optimizer = 12 * PARAM_COUNT // config.world_size
+
+def _validate_memory_profiles(
+    config: RunConfig, ordered: Sequence[RankPayload]
+) -> list[str]:
+    failures: list[str] = []
+    expected_optimizer = memory_formula_bytes(PARAM_COUNT, config.world_size)
     for payload in ordered:
         memory = payload.get("memory") or {}
         if memory.get("optimizer_bytes") != expected_optimizer:
@@ -1953,12 +2134,13 @@ def validate_run(
             )
         if not memory.get("formula_ok"):
             failures.append(f"rank {payload.get('rank')} formula flag false")
+    return failures
 
-    try:
-        loaded = load_checkpoint(checkpoint_dir, config.world_size)
-    except Exception as exc:  # noqa: BLE001 - surface the validation failure
-        failures.append(f"checkpoint load failed: {exc}")
-        return failures
+
+def _validate_loaded_checkpoint(
+    config: RunConfig, loaded: LoadedCheckpoint
+) -> list[str]:
+    failures: list[str] = []
     if loaded.step != config.checkpoint_step:
         failures.append(
             f"checkpoint step {loaded.step} != {config.checkpoint_step}"
@@ -1972,20 +2154,46 @@ def validate_run(
     if not (loaded.step_dir / MANIFEST_NAME).is_file():
         failures.append("checkpoint manifest is missing")
     for state in loaded.ranks:
-        error = _rank_state_finite_error(state)
+        error = _first_nonfinite_rank_field(state)
         if error is not None:
             failures.append(f"rank {state.rank} checkpoint {error}")
     return failures
 
 
-def print_report(
+def validate_run(
     config: RunConfig,
-    payloads: Sequence[dict[str, Any]],
-    loaded: LoadedCheckpoint | None,
-    failures: Sequence[str],
+    payloads: Sequence[RankPayload],
+    checkpoint_dir: str | Path,
+) -> list[str]:
+    ordered, failures, can_continue = _validate_payload_envelope(
+        config, payloads
+    )
+    if not can_continue:
+        return failures
+    record_failures, invalid_steps = _validate_step_records(ordered)
+    failures.extend(record_failures)
+    records_by_rank = [payload.get("records", []) for payload in ordered]
+    failures.extend(
+        _validate_loss_monotonicity(records_by_rank, invalid_steps)
+    )
+    failures.extend(
+        _validate_cross_rank(
+            ordered, records_by_rank, invalid_steps, config.steps
+        )
+    )
+    failures.extend(_validate_memory_profiles(config, ordered))
+    try:
+        loaded = load_checkpoint(checkpoint_dir, config.world_size)
+    except Exception as exc:  # noqa: BLE001 - surface the validation failure
+        failures.append(f"checkpoint load failed: {exc}")
+        return failures
+    failures.extend(_validate_loaded_checkpoint(config, loaded))
+    return failures
+
+
+def _print_loss_curve(
+    reference: Sequence[StepRecordPayload], config: RunConfig
 ) -> None:
-    ordered = sorted(payloads, key=lambda payload: payload["rank"])
-    reference = ordered[0]["records"] if ordered else []
     print(f"LOSS CURVE (global mean, {config.steps} steps)")
     print(
         f"{'step':>4} {'loss':>12} {'delta':>12} {'param_norm':>14} "
@@ -2005,6 +2213,8 @@ def print_report(
         previous = loss
     print()
 
+
+def _print_memory_profile(ordered: Sequence[RankPayload]) -> None:
     print("MEMORY PROFILE (persistent tensors after step 1 backward)")
     print(
         f"{'rank':>4} {'params_B':>9} {'grads_B':>9} {'optimizer_B':>11} "
@@ -2023,6 +2233,8 @@ def print_report(
         )
     print()
 
+
+def _print_manifest_summary(loaded: LoadedCheckpoint | None) -> None:
     print("CHECKPOINT MANIFEST")
     if loaded is None:
         print("unavailable")
@@ -2043,6 +2255,12 @@ def print_report(
         print(f"path={loaded.step_dir}")
     print()
 
+
+def _print_resume_check(
+    ordered: Sequence[RankPayload],
+    loaded: LoadedCheckpoint | None,
+    config: RunConfig,
+) -> None:
     print("RESUME CHECK")
     for payload in ordered:
         print(
@@ -2058,12 +2276,30 @@ def print_report(
         else f"RESUME NOT VERIFIED ({sum(bool(payload.get('resume_verified')) for payload in ordered)}/{config.world_size})"
     )
     print()
+
+
+def _print_failures(failures: Sequence[str]) -> None:
     if failures:
         for failure in failures:
             print(f"FAIL: {failure}")
         print("CHECKS FAILED")
     else:
         print("ALL CHECKS PASSED")
+
+
+def print_report(
+    config: RunConfig,
+    payloads: Sequence[RankPayload],
+    loaded: LoadedCheckpoint | None,
+    failures: Sequence[str],
+) -> None:
+    ordered = sorted(payloads, key=lambda payload: payload["rank"])
+    reference = ordered[0]["records"] if ordered else []
+    _print_loss_curve(reference, config)
+    _print_memory_profile(ordered)
+    _print_manifest_summary(loaded)
+    _print_resume_check(ordered, loaded, config)
+    _print_failures(failures)
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -2087,9 +2323,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=DEFAULT_LR)
     parser.add_argument("--batch-size", type=int, default=BATCH_SIZE)
     parser.add_argument(
-        "--backend", choices=("gloo", "nccl"), default="gloo"
+        "--backend", choices=BACKENDS, default="gloo"
     )
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=DEVICES, default="cpu")
     return parser
 
 
